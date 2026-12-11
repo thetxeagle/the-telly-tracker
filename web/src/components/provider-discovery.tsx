@@ -1,4 +1,4 @@
-import { type FormEvent, useMemo, useState } from "react"
+import { type FormEvent, useMemo, useRef, useState } from "react"
 import { CheckIcon, DownloadIcon, ExternalLinkIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 
 import { MediaArtwork } from "@/components/media-artwork"
@@ -10,20 +10,23 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { api, ApiError } from "@/lib/api"
+import type { ApplicationRefreshResult } from "@/lib/application-state"
 import type { ProviderSearchResult } from "@/lib/types"
 
 type ProviderDiscoveryProps = {
-  onImported: () => Promise<void>
+  onImported: () => Promise<ApplicationRefreshResult>
+  mutationsDisabled: boolean
 }
 
 type MediaTypeFilter = "ALL" | ProviderSearchResult["type"]
 
-export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
+export function ProviderDiscovery({ onImported, mutationsDisabled }: ProviderDiscoveryProps) {
   const [query, setQuery] = useState("")
   const [results, setResults] = useState<ProviderSearchResult[]>([])
   const [searched, setSearched] = useState(false)
   const [searching, setSearching] = useState(false)
-  const [importing, setImporting] = useState<string | null>(null)
+  const importingRef = useRef(new Set<string>())
+  const [importing, setImporting] = useState<Set<string>>(() => new Set())
   const [imported, setImported] = useState<Set<string>>(() => new Set())
   const [message, setMessage] = useState<string | null>(null)
   const [mediaType, setMediaType] = useState<MediaTypeFilter>("ALL")
@@ -64,7 +67,9 @@ export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
 
   async function importResult(result: ProviderSearchResult) {
     const key = `${result.type}:${result.tmdbId}`
-    setImporting(key)
+    if (mutationsDisabled || importingRef.current.has(key)) return
+    importingRef.current.add(key)
+    setImporting(new Set(importingRef.current))
     setMessage(null)
     try {
       await api("/api/providers/import", {
@@ -72,20 +77,20 @@ export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
         body: JSON.stringify({ type: result.type, tmdbId: result.tmdbId }),
       })
       setImported((current) => new Set(current).add(key))
-      setMessage(`${result.title} is now being tracked.`)
-      await onImported()
+      const refresh = await onImported()
+      setMessage(refresh.status === "stale"
+        ? `${result.title} was added, but refreshed data is unavailable. Retry the dashboard refresh above; the title will not be added twice.`
+        : `${result.title} is now being tracked.`)
     } catch (error) {
-      setMessage(error instanceof ApiError ? error.message : "Import failed")
+      setMessage(`${error instanceof ApiError ? error.message : "Import failed"} Try again.`)
     } finally {
-      setImporting(null)
+      importingRef.current.delete(key)
+      setImporting(new Set(importingRef.current))
     }
   }
 
   return (
     <div className="provider-discovery">
-      <JsonLibraryImport imported={imported} importing={importing} onTrack={importResult} />
-
-      <div className="provider-search-divider"><span>or search one title</span></div>
       <form onSubmit={search}>
         <FieldGroup>
           <Field>
@@ -109,10 +114,19 @@ export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
         </FieldGroup>
       </form>
 
-      {message ? <p className="provider-message" role="status">{message}</p> : null}
+      <details className="provider-import-disclosure">
+        <summary>
+          <span>Import a title list</span>
+          <small>Upload JSON and review each match before tracking it.</small>
+        </summary>
+        <JsonLibraryImport imported={imported} importing={importing} mutationsDisabled={mutationsDisabled} onTrack={importResult} />
+      </details>
+
+      {message ? <p className="provider-message" role="alert">{message}</p> : null}
       {searched && results.length === 0 ? <p className="empty-copy">No provider titles matched that search.</p> : null}
       {results.length > 0 ? (
         <>
+          <h2 className="sr-only">Search results</h2>
           <div className="provider-filter-bar">
             <FieldSet className="provider-filter-set">
               <FieldLegend variant="label">Type</FieldLegend>
@@ -150,7 +164,7 @@ export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
             <div className="provider-results" aria-live="polite">
               {filteredResults.map((result) => {
                 const key = `${result.type}:${result.tmdbId}`
-                const pending = importing === key
+                const pending = importing.has(key)
                 const complete = result.inLibrary || imported.has(key)
                 return (
                   <article className="provider-result" key={key}>
@@ -167,7 +181,7 @@ export function ProviderDiscovery({ onImported }: ProviderDiscoveryProps) {
                       <a className={buttonVariants({ variant: "ghost", size: "sm" })} href={getImdbSearchUrl(result)} target="_blank" rel="noreferrer">
                         <ExternalLinkIcon data-icon="inline-start" />Find on IMDb
                       </a>
-                      <Button variant={complete ? "secondary" : "outline"} disabled={pending || complete} onClick={() => importResult(result)}>
+                      <Button variant={complete ? "secondary" : "outline"} disabled={mutationsDisabled || pending || complete} onClick={() => importResult(result)}>
                         {pending ? <LoaderCircleIcon data-icon="inline-start" className="animate-spin" /> : complete ? <CheckIcon data-icon="inline-start" /> : <DownloadIcon data-icon="inline-start" />}
                         {pending ? "Adding" : complete ? "Tracked" : "Track title"}
                       </Button>

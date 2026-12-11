@@ -1,4 +1,4 @@
-import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react"
+import { type MouseEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeftIcon,
   CalendarDaysIcon,
@@ -22,6 +22,7 @@ import {
 
 import { AdminPortal } from "@/components/admin-portal"
 import { AccountSecurity } from "@/components/account-security"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { MediaArtwork } from "@/components/media-artwork"
 import { ProviderDiscovery } from "@/components/provider-discovery"
@@ -54,13 +55,26 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { api, ApiError } from "@/lib/api"
+import type { ApplicationRefreshResult } from "@/lib/application-state"
+import { claimMutation, rejectedMutationFeedback, releaseMutation, staleMutationFeedback, type MutationFeedback } from "@/lib/mutation-feedback"
+import { isPlainNavigationActivation } from "@/lib/navigation"
 import type { DashboardData, Episode, EpisodeSort, LibraryItem, ReleaseItem, UnwatchedReleasePage, UpcomingItem } from "@/lib/types"
 
-type DashboardProps = { data: DashboardData; onRefresh: () => Promise<void>; onLogout: () => void }
+type DashboardProps = {
+  data: DashboardData
+  onRefresh: () => Promise<ApplicationRefreshResult>
+  onLogout: () => void
+  refreshMessage: string | null
+  refreshing: boolean
+}
 type DashboardView = "home" | "library" | "discover" | "release-calendar" | "account" | "admin"
 type LibraryMediaFilter = "ALL" | LibraryItem["type"]
 type LibrarySort = "TITLE_ASC" | "LATEST_EPISODE_DESC" | "RELEASE_DESC" | "RELEASE_ASC"
 type ReleaseWindowFilter = "ALL" | "UNWATCHED"
+type WatchUpdate =
+  | { status: "saved" | "blocked" | "unauthorized" }
+  | { status: "incomplete"; message: string }
+
 const emptyUnwatchedReleasePage: UnwatchedReleasePage = { items: [], total: 0, nextCursor: null }
 
 const dashboardViews: Array<{ id: DashboardView; label: string }> = [
@@ -88,7 +102,11 @@ function getLibraryMediaIdFromLocation() {
   }
 }
 
-export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
+export function Dashboard({ data, onRefresh, onLogout, refreshMessage, refreshing: applicationRefreshing }: DashboardProps) {
+  const mainRef = useRef<HTMLElement>(null)
+  const librarySearchRef = useRef<HTMLInputElement>(null)
+  const focusRequestRef = useRef<"heading" | { mediaId: string } | null>(null)
+  const currentLibraryMediaIdRef = useRef<string | null>(getLibraryMediaIdFromLocation())
   const [currentDate] = useState(() => new Date())
   const [activeView, setActiveView] = useState<DashboardView>(() => getViewFromLocation(data.user.isAdmin))
   const [libraryMediaId, setLibraryMediaId] = useState<string | null>(getLibraryMediaIdFromLocation)
@@ -103,15 +121,27 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
   const [unwatchedLoading, setUnwatchedLoading] = useState(false)
   const [unwatchedError, setUnwatchedError] = useState<string | null>(null)
   const [unwatchedReloadToken, setUnwatchedReloadToken] = useState(0)
-  const [refreshing, setRefreshing] = useState<string | null>(null)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   const [duplicateCleanupOpen, setDuplicateCleanupOpen] = useState(false)
-  const [cleaningDuplicates, setCleaningDuplicates] = useState(false)
   const [libraryMessage, setLibraryMessage] = useState<string | null>(null)
   const [recentEpisodeDialogOpen, setRecentEpisodeDialogOpen] = useState(false)
   const [markingRecentEpisodes, setMarkingRecentEpisodes] = useState(false)
-  const [updatingReleaseEpisodeId, setUpdatingReleaseEpisodeId] = useState<string | null>(null)
   const [releaseWindowMessage, setReleaseWindowMessage] = useState<string | null>(null)
+  const logoutPending = useRef(false)
+  const logoutRetry = useRef<HTMLButtonElement>(null)
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutFailed, setLogoutFailed] = useState(false)
+  const activeMutationsRef = useRef(new Set<string>())
+  const mutationRetriesRef = useRef(new Map<string, () => Promise<void>>())
+  const [pendingMutations, setPendingMutations] = useState<Set<string>>(() => new Set())
+  const [mutationFeedback, setMutationFeedback] = useState<MutationFeedback | null>(null)
+  const mutationsDisabled = refreshMessage !== null
+  const libraryEmpty = !data.library?.length
+  const writesBlocked = useRef(mutationsDisabled)
+  useLayoutEffect(() => { writesBlocked.current = mutationsDisabled }, [mutationsDisabled])
+  useLayoutEffect(() => {
+    if (logoutFailed && !loggingOut) logoutRetry.current?.focus()
+  }, [logoutFailed, loggingOut])
   const visibleLibrary = useMemo(() => {
     const normalizedLibraryQuery = libraryQuery.trim().toLowerCase()
     return [...(data.library ?? [])]
@@ -132,6 +162,9 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
     () => (data.library ?? []).filter((item) => selectedLibraryIds.has(item.id)),
     [data.library, selectedLibraryIds]
   )
+  const selectedWatchPending = selectedLibraryItems.some((item) =>
+    pendingMutations.has(`movie:${item.id}`) || item.episodes.some((episode) => pendingMutations.has(`episode:${episode.id}`)),
+  )
   const nextUpcoming = useMemo(
     () => data.upcoming.filter((item) => new Date(item.date).getTime() > currentDate.getTime()),
     [currentDate, data.upcoming]
@@ -146,22 +179,46 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
     () => data.upcoming.filter((item) => item.kind === "EPISODE" && !item.watched && isRecentlyReleased(item.date, currentDate)),
     [currentDate, data.upcoming]
   )
+  const recentWatchPending = recentUnwatchedEpisodes.some((episode) => pendingMutations.has(`episode:${episode.id}`))
   useEffect(() => {
-    const syncView = () => {
+    const syncView = (restoreFocus = false) => {
       if (window.location.hash.split("/", 1)[0] === "#upcoming") {
         window.history.replaceState(null, "", window.location.hash.replace("#upcoming", "#release-calendar"))
       }
-      setActiveView(getViewFromLocation(data.user.isAdmin))
-      setLibraryMediaId(getLibraryMediaIdFromLocation())
+      const nextView = getViewFromLocation(data.user.isAdmin)
+      const nextLibraryMediaId = getLibraryMediaIdFromLocation()
+      if (restoreFocus) {
+        focusRequestRef.current = currentLibraryMediaIdRef.current && !nextLibraryMediaId
+          ? { mediaId: currentLibraryMediaIdRef.current }
+          : "heading"
+      }
+      currentLibraryMediaIdRef.current = nextLibraryMediaId
+      setActiveView(nextView)
+      setLibraryMediaId(nextLibraryMediaId)
     }
-    syncView()
-    window.addEventListener("hashchange", syncView)
-    window.addEventListener("popstate", syncView)
+    syncView(false)
+    const restoreView = () => syncView(true)
+    window.addEventListener("hashchange", restoreView)
+    window.addEventListener("popstate", restoreView)
     return () => {
-      window.removeEventListener("hashchange", syncView)
-      window.removeEventListener("popstate", syncView)
+      window.removeEventListener("hashchange", restoreView)
+      window.removeEventListener("popstate", restoreView)
     }
   }, [data.user.isAdmin])
+
+  useLayoutEffect(() => {
+    const request = focusRequestRef.current
+    if (!request) return
+    focusRequestRef.current = null
+
+    const target = request === "heading"
+      ? mainRef.current?.querySelector<HTMLElement>("h1")
+      : mainRef.current?.querySelector<HTMLElement>(`[data-library-title-id="${CSS.escape(request.mediaId)}"]`)
+        ?? mainRef.current?.querySelector<HTMLElement>("#library-heading")
+    if (!target) return
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1")
+    target.focus({ preventScroll: true })
+  }, [activeView, libraryMediaId])
 
   useEffect(() => {
     if (activeView !== "release-calendar" || releaseWindowFilter !== "UNWATCHED") return
@@ -181,19 +238,31 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
 
   function goToView(view: DashboardView) {
     if (activeView !== view) window.history.pushState(null, "", `#${view}`)
+    focusRequestRef.current = "heading"
+    currentLibraryMediaIdRef.current = null
     setActiveView(view)
     setLibraryMediaId(null)
     window.scrollTo({ top: 0, behavior: "auto" })
   }
 
   function navigate(event: MouseEvent<HTMLAnchorElement>, view: DashboardView) {
+    if (!isPlainNavigationActivation(event)) return
     event.preventDefault()
     goToView(view)
   }
 
+  function clearLibraryFilters() {
+    setLibraryQuery("")
+    setLibraryMediaType("ALL")
+    librarySearchRef.current?.focus()
+  }
+
   function openLibraryTitle(event: MouseEvent<HTMLAnchorElement>, mediaId: string) {
+    if (!isPlainNavigationActivation(event)) return
     event.preventDefault()
     window.history.pushState(null, "", `#library/${encodeURIComponent(mediaId)}`)
+    focusRequestRef.current = "heading"
+    currentLibraryMediaIdRef.current = mediaId
     setActiveView("library")
     setLibraryMediaId(mediaId)
     window.scrollTo({ top: 0, behavior: "auto" })
@@ -201,17 +270,102 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
 
   function closeLibraryTitle() {
     window.history.pushState(null, "", "#library")
+    focusRequestRef.current = libraryMediaId ? { mediaId: libraryMediaId } : "heading"
+    currentLibraryMediaIdRef.current = null
     setLibraryMediaId(null)
     window.scrollTo({ top: 0, behavior: "auto" })
   }
 
+  function mutationPending(key: string) {
+    return pendingMutations.has(key)
+  }
+
+  function updatePendingMutations() {
+    setPendingMutations(new Set(activeMutationsRef.current))
+  }
+
+  async function retryMutationRefresh(key: string, label: string, onFresh: () => void) {
+    if (!claimMutation(activeMutationsRef.current, key)) return
+    updatePendingMutations()
+    try {
+      const result = await onRefresh()
+      if (result.status === "fresh") {
+        onFresh()
+        mutationRetriesRef.current.delete(key)
+        setMutationFeedback((current) => current?.key === key ? null : current)
+      } else if (result.status === "stale") {
+        setMutationFeedback(staleMutationFeedback(key, label))
+      }
+    } finally {
+      releaseMutation(activeMutationsRef.current, key)
+      updatePendingMutations()
+    }
+  }
+
+  async function runMutation<T>(
+    key: string,
+    label: string,
+    write: () => Promise<T>,
+    onFresh?: (value: T) => void,
+    reconcileRejected = false,
+  ) {
+    if (writesBlocked.current || !claimMutation(activeMutationsRef.current, key)) return
+    updatePendingMutations()
+    mutationRetriesRef.current.delete(key)
+    if (!reconcileRejected) mutationRetriesRef.current.set(key, () => runMutation(key, label, write, onFresh))
+    setMutationFeedback((current) => current?.key === key ? null : current)
+    try {
+      let value: T
+      try {
+        value = await write()
+      } catch (error) {
+        if (reconcileRejected) {
+          const refresh = await onRefresh()
+          if (refresh.status === "unauthorized") return
+          setMutationFeedback({
+            key,
+            title: `${label} could not be confirmed`,
+            message: refresh.status === "stale"
+              ? "Retry the dashboard refresh before making another change."
+              : "Check the refreshed dashboard before repeating this action.",
+            variant: "destructive",
+            hideRetry: true,
+          })
+        } else {
+          setMutationFeedback(rejectedMutationFeedback(key, label, error))
+        }
+        return
+      }
+
+      const result = await onRefresh()
+      if (result.status === "fresh") {
+        onFresh?.(value)
+        mutationRetriesRef.current.delete(key)
+        setMutationFeedback((current) => current?.key === key ? null : current)
+      } else if (result.status === "stale") {
+        mutationRetriesRef.current.set(key, () => retryMutationRefresh(key, label, () => onFresh?.(value)))
+        setMutationFeedback(staleMutationFeedback(key, label))
+      }
+    } finally {
+      releaseMutation(activeMutationsRef.current, key)
+      updatePendingMutations()
+    }
+  }
+
+  function retryMutation(key: string) {
+    void mutationRetriesRef.current.get(key)?.()
+  }
+
   async function toggleFavorite(mediaId: string, favorite: boolean) {
-    await api(`/api/library/${mediaId}`, { method: "PATCH", body: JSON.stringify({ favorite: !favorite }) })
-    setUnwatchedReleasePage((page) => ({
-      ...page,
-      items: page.items.map((item) => item.mediaId === mediaId ? { ...item, favorite: !favorite } : item),
-    }))
-    await onRefresh()
+    await runMutation(
+      `favorite:${mediaId}`,
+      "Favorite update",
+      () => api(`/api/library/${mediaId}`, { method: "PATCH", body: JSON.stringify({ favorite: !favorite }) }),
+      () => setUnwatchedReleasePage((page) => ({
+        ...page,
+        items: page.items.map((item) => item.mediaId === mediaId ? { ...item, favorite: !favorite } : item),
+      })),
+    )
   }
 
   async function loadMoreUnwatchedReleases() {
@@ -233,24 +387,76 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
   }
 
   async function setEpisodeWatched(episodeId: string, watched: boolean) {
-    await api(`/api/episodes/${episodeId}`, { method: "PATCH", body: JSON.stringify({ watched }) })
-    await onRefresh()
+    await runMutation(
+      `episode:${episodeId}`,
+      "Episode update",
+      () => api(`/api/episodes/${episodeId}`, { method: "PATCH", body: JSON.stringify({ watched }) }),
+    )
   }
 
-  async function setEpisodesWatched(episodeIds: string[], watched: boolean) {
-    const batchSize = 500
-    for (let start = 0; start < episodeIds.length; start += batchSize) {
-      await api("/api/episodes", { method: "PATCH", body: JSON.stringify({ episodeIds: episodeIds.slice(start, start + batchSize), watched }) })
+  function reloadUnwatchedReleases() {
+    if (releaseWindowFilter !== "UNWATCHED") return
+    setUnwatchedReleasePage(emptyUnwatchedReleasePage)
+    setUnwatchedLoading(true)
+    setUnwatchedReloadToken((value) => value + 1)
+  }
+
+  async function updateWatchState(episodeIds: string[], movieIds: string[], watched: boolean): Promise<WatchUpdate> {
+    const keys = [...episodeIds.map((id) => `episode:${id}`), ...movieIds.map((id) => `movie:${id}`)]
+    if (writesBlocked.current || keys.some((key) => activeMutationsRef.current.has(key))) return { status: "blocked" }
+    for (const key of keys) claimMutation(activeMutationsRef.current, key)
+    updatePendingMutations()
+
+    let accepted = 0
+    let failure: string | null = null
+    try {
+      try {
+        const batchSize = 500
+        for (let start = 0; start < episodeIds.length; start += batchSize) {
+          const batch = episodeIds.slice(start, start + batchSize)
+          await api("/api/episodes", { method: "PATCH", body: JSON.stringify({ episodeIds: batch, watched }) })
+          accepted += batch.length
+        }
+        for (const mediaId of movieIds) {
+          await api(`/api/library/${mediaId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: watched ? "WATCHED" : "PLANNED" }),
+          })
+          accepted += 1
+        }
+      } catch (error) {
+        failure = error instanceof ApiError ? error.message : "The request could not be confirmed."
+      }
+
+      const result = await onRefresh()
+      if (result.status === "unauthorized") return { status: "unauthorized" }
+      if (result.status === "fresh") reloadUnwatchedReleases()
+      if (failure !== null) {
+        const progress = accepted ? `Confirmed ${accepted} of ${keys.length} changes. ` : ""
+        const next = result.status === "stale"
+          ? "Retry the dashboard refresh before trying again."
+          : "Check the updated watch states before retrying remaining changes."
+        return { status: "incomplete", message: `${progress}${failure} ${next}` }
+      }
+      if (result.status === "stale") {
+        return { status: "incomplete", message: "The watch changes were accepted by the server." }
+      }
+      return { status: "saved" }
+    } finally {
+      for (const key of keys) releaseMutation(activeMutationsRef.current, key)
+      updatePendingMutations()
     }
-    await onRefresh()
   }
 
   async function setMovieWatched(mediaId: string, watched: boolean) {
-    await api(`/api/library/${mediaId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: watched ? "WATCHED" : "PLANNED" }),
-    })
-    await onRefresh()
+    await runMutation(
+      `movie:${mediaId}`,
+      "Movie update",
+      () => api(`/api/library/${mediaId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: watched ? "WATCHED" : "PLANNED" }),
+      }),
+    )
   }
 
   async function setReleaseWatched(item: ReleaseItem) {
@@ -259,13 +465,14 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
   }
 
   async function setCalendarEpisodeWatched(item: UpcomingItem) {
-    if (item.kind !== "EPISODE" || !hasReleased(item.date) || updatingReleaseEpisodeId) return
-
-    setUpdatingReleaseEpisodeId(item.id)
+    if (item.kind !== "EPISODE" || !hasReleased(item.date)) return
     setReleaseWindowMessage(null)
-    try {
-      const watched = !item.watched
-      await api(`/api/episodes/${item.id}`, { method: "PATCH", body: JSON.stringify({ watched }) })
+    const watched = !item.watched
+    await runMutation(
+      `episode:${item.id}`,
+      "Episode update",
+      () => api(`/api/episodes/${item.id}`, { method: "PATCH", body: JSON.stringify({ watched }) }),
+      () => {
       if (releaseWindowFilter === "UNWATCHED" && watched) {
         setUnwatchedReleasePage((page) => ({
           ...page,
@@ -273,13 +480,9 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
           total: Math.max(0, page.total - 1),
         }))
       }
-      await onRefresh()
       setReleaseWindowMessage(`${item.title} ${item.detail} marked ${watched ? "watched" : "not watched"}.`)
-    } catch (error) {
-      setReleaseWindowMessage(error instanceof ApiError ? error.message : "The episode watch state could not be updated")
-    } finally {
-      setUpdatingReleaseEpisodeId(null)
-    }
+      },
+    )
   }
 
   function toggleLibrarySelection(mediaId: string, selected: boolean) {
@@ -305,7 +508,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
   }
 
   async function updateSelectedLibraryWatched(watched: boolean) {
-    if (selectedLibraryItems.length === 0 || libraryBulkUpdating) return
+    if (writesBlocked.current || selectedLibraryItems.length === 0 || libraryBulkUpdating) return
 
     const episodeIds = selectedLibraryItems.flatMap((item) => item.type === "SHOW"
       ? item.episodes
@@ -324,116 +527,118 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
     setLibraryBulkUpdating(true)
     setLibraryMessage(null)
     try {
-      const requests: Array<Promise<unknown>> = movieIds.map((mediaId) => api(`/api/library/${mediaId}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: watched ? "WATCHED" : "PLANNED" }),
-      }))
-      const batchSize = 500
-      for (let start = 0; start < episodeIds.length; start += batchSize) {
-        requests.push(api("/api/episodes", {
-          method: "PATCH",
-          body: JSON.stringify({ episodeIds: episodeIds.slice(start, start + batchSize), watched }),
-        }))
+      const outcome = await updateWatchState(episodeIds, movieIds, watched)
+      if (outcome.status === "incomplete") setLibraryMessage(outcome.message)
+      if (outcome.status === "saved") {
+        const selectedCount = selectedLibraryItems.length
+        clearLibrarySelection()
+        setLibraryMessage(`${selectedCount} selected ${selectedCount === 1 ? "title" : "titles"} marked ${watched ? "watched" : "not watched"}. Only released movies and aired episodes were changed.`)
       }
-      await Promise.all(requests)
-      await onRefresh()
-      const selectedCount = selectedLibraryItems.length
-      clearLibrarySelection()
-      setLibraryMessage(`${selectedCount} selected ${selectedCount === 1 ? "title" : "titles"} marked ${watched ? "watched" : "not watched"}. Only released movies and aired episodes were changed.`)
-    } catch (error) {
-      setLibraryMessage(error instanceof ApiError ? error.message : "Selected titles could not be updated")
     } finally {
       setLibraryBulkUpdating(false)
     }
   }
 
   async function markRecentEpisodesWatched() {
-    if (recentUnwatchedEpisodes.length === 0 || markingRecentEpisodes) return
-
+    if (writesBlocked.current || recentUnwatchedEpisodes.length === 0 || markingRecentEpisodes) return
     setMarkingRecentEpisodes(true)
+    setRecentEpisodeDialogOpen(false)
     setReleaseWindowMessage(null)
     try {
       const episodeIds = recentUnwatchedEpisodes.map((item) => item.id)
-
-      const batchSize = 500
-      for (let start = 0; start < episodeIds.length; start += batchSize) {
-        await api("/api/episodes", {
-          method: "PATCH",
-          body: JSON.stringify({ episodeIds: episodeIds.slice(start, start + batchSize), watched: true }),
-        })
+      const outcome = await updateWatchState(episodeIds, [], true)
+      if (outcome.status === "incomplete") setReleaseWindowMessage(outcome.message)
+      if (outcome.status === "saved") {
+        setReleaseWindowMessage(`Marked ${episodeIds.length} recently released ${episodeIds.length === 1 ? "episode" : "episodes"} watched. Movies and future episodes were not changed.`)
       }
-
-      const markedCount = recentUnwatchedEpisodes.length
-      await onRefresh()
-      if (releaseWindowFilter === "UNWATCHED") {
-        setUnwatchedReleasePage(emptyUnwatchedReleasePage)
-        setUnwatchedLoading(true)
-        setUnwatchedReloadToken((value) => value + 1)
-      }
-      setReleaseWindowMessage(`Marked ${markedCount} recently released ${markedCount === 1 ? "episode" : "episodes"} watched. Movies and future episodes were not changed.`)
-    } catch (error) {
-      setReleaseWindowMessage(error instanceof ApiError ? error.message : "Recently released episodes could not be marked watched")
     } finally {
       setMarkingRecentEpisodes(false)
-      setRecentEpisodeDialogOpen(false)
     }
   }
 
   async function addToLibrary(mediaId: string) {
-    await api(`/api/library/${mediaId}`, { method: "PATCH", body: JSON.stringify({ status: "PLANNED" }) })
-    await onRefresh()
+    await runMutation(
+      `catalog:${mediaId}`,
+      "Library update",
+      () => api(`/api/library/${mediaId}`, { method: "PATCH", body: JSON.stringify({ status: "PLANNED" }) }),
+    )
   }
 
   async function removeFromLibrary(mediaId: string) {
-    await api(`/api/library/${mediaId}`, { method: "DELETE" })
-    await onRefresh()
+    await runMutation(
+      `remove:${mediaId}`,
+      "Library removal",
+      () => api(`/api/library/${mediaId}`, { method: "DELETE" }),
+      () => {
+        if (currentLibraryMediaIdRef.current === mediaId) closeLibraryTitle()
+      },
+      true,
+    )
   }
 
   async function removeDuplicateEntries() {
-    setCleaningDuplicates(true)
+    if (writesBlocked.current) return
+    setDuplicateCleanupOpen(false)
     setLibraryMessage(null)
-    try {
-      const result = await api<{ removedEntries: number; groups: number; skippedGroups: number; transferredEpisodes: number }>(
+    await runMutation(
+      "duplicates",
+      "Duplicate cleanup",
+      () => api<{ removedEntries: number; groups: number; skippedGroups: number; transferredEpisodes: number }>(
         "/api/library/duplicates",
-        { method: "DELETE" }
-      )
-      await onRefresh()
-      setDuplicateCleanupOpen(false)
-      setLibraryMessage(
+        { method: "DELETE" },
+      ),
+      (result) => setLibraryMessage(
         result.removedEntries === 0
           ? result.skippedGroups > 0
             ? `${result.skippedGroups} duplicate ${result.skippedGroups === 1 ? "group was" : "groups were"} left unchanged because its watch history could not be transferred safely.`
             : "No duplicate library entries were found."
-          : `Removed ${result.removedEntries} duplicate ${result.removedEntries === 1 ? "entry" : "entries"} across ${result.groups - result.skippedGroups} ${result.groups - result.skippedGroups === 1 ? "title" : "titles"}.${result.skippedGroups > 0 ? ` ${result.skippedGroups} unsafe ${result.skippedGroups === 1 ? "group was" : "groups were"} left unchanged.` : ""}`
-      )
-    } catch (error) {
-      setLibraryMessage(error instanceof ApiError ? error.message : "Duplicate cleanup failed")
-    } finally {
-      setCleaningDuplicates(false)
-    }
+          : `Removed ${result.removedEntries} duplicate ${result.removedEntries === 1 ? "entry" : "entries"} across ${result.groups - result.skippedGroups} ${result.groups - result.skippedGroups === 1 ? "title" : "titles"}.${result.skippedGroups > 0 ? ` ${result.skippedGroups} unsafe ${result.skippedGroups === 1 ? "group was" : "groups were"} left unchanged.` : ""}`,
+      ),
+      true,
+    )
   }
 
   async function refreshMedia(mediaId: string) {
-    setRefreshing(mediaId)
+    if (writesBlocked.current) return
     setSyncMessage(null)
-    try {
-      await api(`/api/media/${mediaId}/refresh`, { method: "POST" })
-      await onRefresh()
-      setSyncMessage("Provider metadata is up to date.")
-    } catch (error) {
-      setSyncMessage(error instanceof ApiError ? error.message : "Metadata refresh failed")
-    } finally {
-      setRefreshing(null)
+    await runMutation(
+      `metadata:${mediaId}`,
+      "Metadata refresh",
+      () => api(`/api/media/${mediaId}/refresh`, { method: "POST" }),
+      () => setSyncMessage("Provider metadata is up to date."),
+      true,
+    )
+  }
+
+  async function retryDashboard() {
+    if (mutationFeedback?.variant === "default") {
+      await mutationRetriesRef.current.get(mutationFeedback.key)?.()
+      return
     }
+    if ((await onRefresh()).status === "fresh") reloadUnwatchedReleases()
   }
 
   async function logout() {
-    await api("/api/auth/logout", { method: "POST" })
-    onLogout()
+    if (logoutPending.current) return
+    logoutPending.current = true
+    setLoggingOut(true)
+    try {
+      await api("/api/auth/logout", { method: "POST" })
+      onLogout()
+    } catch {
+      setLogoutFailed(true)
+    } finally {
+      logoutPending.current = false
+      setLoggingOut(false)
+    }
   }
 
   return (
     <div className="dashboard-shell">
+      <a className="skip-link" href="#main-content" onClick={(event) => {
+        event.preventDefault()
+        mainRef.current?.focus()
+      }}>Skip to main content</a>
       <header className="topbar">
         <a className="brand" href="#home" aria-label="Telly Tracker home" onClick={(event) => navigate(event, "home")}>
           <img className="brand-logo" src="/telly-tracker-logo.svg" alt="" />
@@ -468,28 +673,59 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
-              <DropdownMenuItem className="profile-menu-signout" onClick={logout}>
-                <LogOutIcon />Log out
+              <DropdownMenuItem className="profile-menu-signout" disabled={loggingOut} onClick={logout}>
+                <LogOutIcon />{loggingOut ? "Signing out…" : "Log out"}
               </DropdownMenuItem>
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       </header>
 
-      <main id={activeView} className="dashboard-main">
+      <main ref={mainRef} id="main-content" data-view={activeView} className="dashboard-main" tabIndex={-1}>
+        {logoutFailed ? (
+          <Alert variant="destructive">
+            <LogOutIcon aria-hidden="true" />
+            <AlertTitle>Could not confirm sign-out</AlertTitle>
+            <AlertDescription>Try again to finish signing out.</AlertDescription>
+            <Button ref={logoutRetry} className="col-start-2 mt-2 justify-self-start" type="button" size="sm" variant="outline" disabled={loggingOut} onClick={logout}>
+              {loggingOut ? "Signing out…" : "Retry sign-out"}
+            </Button>
+          </Alert>
+        ) : loggingOut ? <p className="empty-copy" role="status">Signing out…</p> : null}
+        {refreshMessage ? (
+          <Alert variant="destructive">
+            <RefreshCwIcon aria-hidden="true" />
+            <AlertTitle>Updates are temporarily unavailable</AlertTitle>
+            <AlertDescription>{refreshMessage}</AlertDescription>
+            <AlertAction><Button type="button" size="sm" variant="outline" disabled={applicationRefreshing} onClick={retryDashboard}>{applicationRefreshing ? "Retrying…" : "Retry"}</Button></AlertAction>
+          </Alert>
+        ) : null}
+        {mutationFeedback ? (
+          <Alert variant={mutationFeedback.variant} aria-live="assertive">
+            <RefreshCwIcon aria-hidden="true" />
+            <AlertTitle>{mutationFeedback.title}</AlertTitle>
+            <AlertDescription>{mutationFeedback.message}</AlertDescription>
+            {mutationFeedback.hideRetry || mutationsDisabled ? null : <AlertAction>
+              <Button type="button" size="sm" variant="outline" disabled={mutationPending(mutationFeedback.key)} onClick={() => retryMutation(mutationFeedback.key)}>
+                {mutationPending(mutationFeedback.key) ? "Retrying…" : "Try again"}
+              </Button>
+            </AlertAction>}
+          </Alert>
+        ) : null}
         {activeView === "home" ? (
           <>
             <section className="welcome">
-              <h1>Good evening, {data.user.name}</h1>
+              <h1 tabIndex={-1}>Good evening, {data.user.name}</h1>
               <p className="welcome-lead">Know what aired. Track what you watched.</p>
               <p>Review recent releases, check what lands next, or update any episode in your library.</p>
             </section>
+            {libraryEmpty ? <FindFirstTitle onDiscover={(event) => navigate(event, "discover")} /> : null}
             <div className="content-split">
               <section aria-labelledby="new-releases-heading">
                 <SectionHeading id="new-releases-heading">Released in the last 30 days</SectionHeading>
-                <ReleaseList items={data.newReleases ?? []} onWatched={setReleaseWatched} />
+                <ReleaseList items={data.newReleases ?? []} onWatched={setReleaseWatched} pendingMutations={pendingMutations} mutationsDisabled={mutationsDisabled} />
               </section>
-              <UpcomingPanel items={nextUpcoming.slice(0, 6)} onFavorite={toggleFavorite} />
+              <UpcomingPanel items={nextUpcoming.slice(0, 6)} onFavorite={toggleFavorite} pendingMutations={pendingMutations} mutationsDisabled={mutationsDisabled} />
             </div>
             <Separator />
             <section className="home-summary" aria-labelledby="home-library-heading">
@@ -500,7 +736,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
         ) : null}
 
         {activeView === "library" ? (
-          <section aria-labelledby="library-heading">
+          <section className="library-view" aria-labelledby="library-heading">
             {selectedLibraryItem ? (
               <LibraryDetail
                 key={`${selectedLibraryItem.id}:${data.user.episodeSort}`}
@@ -508,11 +744,18 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                 defaultEpisodeSort={data.user.episodeSort}
                 onBack={closeLibraryTitle}
                 onEpisodeWatched={setEpisodeWatched}
-                onEpisodesWatched={setEpisodesWatched}
+                onEpisodesWatched={(ids, watched) => updateWatchState(ids, [], watched)}
                 onFavorite={toggleFavorite}
                 onMovieWatched={setMovieWatched}
                 onRemove={removeFromLibrary}
+                pendingMutations={pendingMutations}
+                mutationsDisabled={mutationsDisabled}
               />
+            ) : libraryEmpty ? (
+              <>
+                <ViewHeading id="library-heading" title="Your library" />
+                <FindFirstTitle onDiscover={(event) => navigate(event, "discover")} />
+              </>
             ) : (
               <>
                 <ViewHeading id="library-heading" title="Your library" detail="Browse your tracked movies and shows, then open a title to manage its watch history." />
@@ -522,7 +765,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                   <label className="library-search">
                     <SearchIcon aria-hidden="true" />
                     <span className="sr-only">Search your library</span>
-                    <Input value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} placeholder="Search your library" />
+                    <Input ref={librarySearchRef} value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} placeholder="Search your library" />
                   </label>
                   <div className="library-toolbar-controls">
                     <ToggleGroup value={[libraryMediaType]} onValueChange={(values) => {
@@ -547,7 +790,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                     </Button>
                     {data.summary.duplicateEntries > 0 ? (
                       <AlertDialog open={duplicateCleanupOpen} onOpenChange={setDuplicateCleanupOpen}>
-                        <AlertDialogTrigger render={<Button variant="outline" size="sm" />}>
+                        <AlertDialogTrigger disabled={mutationsDisabled || mutationPending("duplicates")} render={<Button variant="outline" size="sm" />}>
                           <Trash2Icon data-icon="inline-start" />Remove {data.summary.duplicateEntries} duplicate{data.summary.duplicateEntries === 1 ? "" : "s"}
                         </AlertDialogTrigger>
                         <AlertDialogContent>
@@ -559,8 +802,8 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                           </AlertDialogHeader>
                           <AlertDialogFooter>
                             <AlertDialogCancel>Cancel</AlertDialogCancel>
-                            <AlertDialogAction variant="destructive" disabled={cleaningDuplicates} onClick={removeDuplicateEntries}>
-                              {cleaningDuplicates ? "Cleaning up…" : "Remove duplicates"}
+                            <AlertDialogAction variant="destructive" disabled={mutationsDisabled || mutationPending("duplicates")} onClick={removeDuplicateEntries}>
+                              {mutationPending("duplicates") ? "Cleaning up…" : "Remove duplicates"}
                             </AlertDialogAction>
                           </AlertDialogFooter>
                         </AlertDialogContent>
@@ -575,8 +818,8 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                     <Button size="sm" variant="ghost" disabled={libraryBulkUpdating || visibleLibrary.length === 0 || visibleLibrary.every((item) => selectedLibraryIds.has(item.id))} onClick={selectVisibleLibrary}>Select visible</Button>
                     <Button size="sm" variant="ghost" disabled={libraryBulkUpdating || selectedLibraryIds.size === 0} onClick={clearLibrarySelection}>Clear</Button>
                     <div className="library-bulk-actions">
-                      <Button size="sm" variant="outline" disabled={libraryBulkUpdating || selectedLibraryIds.size === 0} onClick={() => updateSelectedLibraryWatched(false)}>Mark not watched</Button>
-                      <Button size="sm" disabled={libraryBulkUpdating || selectedLibraryIds.size === 0} onClick={() => updateSelectedLibraryWatched(true)}>
+                      <Button size="sm" variant="outline" disabled={mutationsDisabled || selectedWatchPending || libraryBulkUpdating || selectedLibraryIds.size === 0} onClick={() => updateSelectedLibraryWatched(false)}>Mark not watched</Button>
+                      <Button size="sm" disabled={mutationsDisabled || selectedWatchPending || libraryBulkUpdating || selectedLibraryIds.size === 0} onClick={() => updateSelectedLibraryWatched(true)}>
                         {libraryBulkUpdating ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : <CheckIcon data-icon="inline-start" />}
                         Mark watched
                       </Button>
@@ -590,12 +833,19 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                       item={item}
                       onOpen={openLibraryTitle}
                       onFavorite={toggleFavorite}
+                      pending={mutationPending(`favorite:${item.id}`)}
+                      mutationsDisabled={mutationsDisabled}
                       selectionMode={librarySelectionMode}
                       selected={selectedLibraryIds.has(item.id)}
                       onSelectedChange={(selected) => toggleLibrarySelection(item.id, selected)}
                     />
                   ))}
-                  {visibleLibrary.length === 0 ? <p className="empty-copy library-empty">No tracked titles match those filters.</p> : null}
+                  {visibleLibrary.length === 0 ? (
+                    <div className="empty-copy library-empty">
+                      <p>No tracked titles match those filters.</p>
+                      <Button className="mt-3" variant="outline" onClick={clearLibraryFilters}>Clear filters</Button>
+                    </div>
+                  ) : null}
                 </div>
               </>
             )}
@@ -605,8 +855,8 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
         {activeView === "discover" ? (
           <section aria-labelledby="discover-heading">
             <ViewHeading id="discover-heading" title="Discover" detail="Search TMDB for a title to track, with TVmaze episode schedules when available." />
-            <ProviderDiscovery onImported={onRefresh} />
-            <h3 className="catalog-heading">From your catalog</h3>
+            <ProviderDiscovery onImported={onRefresh} mutationsDisabled={mutationsDisabled} />
+            <h2 className="catalog-heading">From your catalog</h2>
             {syncMessage ? <p className="provider-message" role="status">{syncMessage}</p> : null}
             <div className="discover-rail">
               {data.discover.map((item) => (
@@ -624,13 +874,13 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                       </a>
                     ) : null}
                     {item.providerBacked ? (
-                      <Button variant="ghost" size="icon" aria-label={`Refresh ${item.title} metadata`} disabled={refreshing === item.id} onClick={() => refreshMedia(item.id)}>
-                        {refreshing === item.id ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />}
+                      <Button variant="ghost" size="icon" aria-label={`Refresh ${item.title} metadata`} disabled={mutationsDisabled || mutationPending(`metadata:${item.id}`)} onClick={() => refreshMedia(item.id)}>
+                        {mutationPending(`metadata:${item.id}`) ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />}
                       </Button>
                     ) : null}
-                    <Button variant={item.inLibrary ? "secondary" : "outline"} disabled={item.inLibrary} onClick={() => addToLibrary(item.id)}>
-                      {item.inLibrary ? <CheckIcon data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
-                      {item.inLibrary ? "Tracked" : "Track title"}
+                    <Button variant={item.inLibrary ? "secondary" : "outline"} disabled={item.inLibrary || mutationsDisabled || mutationPending(`catalog:${item.id}`)} onClick={() => addToLibrary(item.id)}>
+                      {mutationPending(`catalog:${item.id}`) ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : item.inLibrary ? <CheckIcon data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
+                      {mutationPending(`catalog:${item.id}`) ? "Adding…" : item.inLibrary ? "Tracked" : "Track title"}
                     </Button>
                   </div>
                 </article>
@@ -669,7 +919,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                     : `${unwatchedReleasePage.items.length} of ${unwatchedReleasePage.total} releases`
                   : `${releaseWindowItems.length} ${releaseWindowItems.length === 1 ? "release" : "releases"}`}</span>
                 <AlertDialog open={recentEpisodeDialogOpen} onOpenChange={setRecentEpisodeDialogOpen}>
-                  <AlertDialogTrigger render={<Button variant="outline" size="sm" />} disabled={markingRecentEpisodes || recentUnwatchedEpisodes.length === 0}>
+                  <AlertDialogTrigger render={<Button variant="outline" size="sm" />} disabled={mutationsDisabled || recentWatchPending || markingRecentEpisodes || recentUnwatchedEpisodes.length === 0}>
                     {markingRecentEpisodes ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : <CheckIcon data-icon="inline-start" />}
                     Mark recent episodes watched
                   </AlertDialogTrigger>
@@ -682,7 +932,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>Cancel</AlertDialogCancel>
-                      <AlertDialogAction disabled={markingRecentEpisodes} onClick={markRecentEpisodesWatched}>
+                      <AlertDialogAction disabled={mutationsDisabled || recentWatchPending || markingRecentEpisodes} onClick={markRecentEpisodesWatched}>
                         {markingRecentEpisodes ? "Marking…" : "Mark episodes watched"}
                       </AlertDialogAction>
                     </AlertDialogFooter>
@@ -696,7 +946,8 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
               onFavorite={toggleFavorite}
               onEpisodeWatched={setCalendarEpisodeWatched}
               onOpen={openLibraryTitle}
-              updatingEpisodeId={updatingReleaseEpisodeId}
+              pendingMutations={pendingMutations}
+              mutationsDisabled={mutationsDisabled}
               referenceDate={currentDate}
               emptyMessage={releaseWindowFilter === "UNWATCHED"
                 ? unwatchedLoading
@@ -728,7 +979,7 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
         ) : null}
 
         {activeView === "admin" && data.user.isAdmin ? <AdminPortal /> : null}
-        {activeView === "account" ? <AccountSecurity onPreferencesChanged={onRefresh} /> : null}
+        {activeView === "account" ? <AccountSecurity onRefreshDashboard={onRefresh} /> : null}
 
         {activeView !== "admin" && activeView !== "account" ? <footer className="provider-credits" aria-label="Media data credits">
           <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer" aria-label="The Movie Database">
@@ -742,8 +993,17 @@ export function Dashboard({ data, onRefresh, onLogout }: DashboardProps) {
   )
 }
 
-function ViewHeading({ id, title, detail }: { id: string; title: string; detail: string }) {
-  return <header className="view-heading"><h1 id={id}>{title}</h1><p>{detail}</p></header>
+function ViewHeading({ id, title, detail }: { id: string; title: string; detail?: string }) {
+  return <header className="view-heading"><h1 id={id} tabIndex={-1}>{title}</h1>{detail ? <p>{detail}</p> : null}</header>
+}
+
+function FindFirstTitle({ onDiscover }: { onDiscover: (event: MouseEvent<HTMLAnchorElement>) => void }) {
+  return (
+    <div className="flex flex-wrap items-center gap-4 rounded-xl border border-border bg-card/50 p-4">
+      <p className="text-sm text-muted-foreground">Your library is empty.</p>
+      <a className={buttonVariants()} data-slot="button" href="#discover" onClick={onDiscover}>Find a title</a>
+    </div>
+  )
 }
 
 function LibrarySummary({ data }: { data: DashboardData }) {
@@ -757,10 +1017,12 @@ function LibrarySummary({ data }: { data: DashboardData }) {
   )
 }
 
-function LibraryCoverCard({ item, onOpen, onFavorite, selectionMode, selected, onSelectedChange }: {
+function LibraryCoverCard({ item, onOpen, onFavorite, pending, mutationsDisabled, selectionMode, selected, onSelectedChange }: {
   item: LibraryItem
   onOpen: (event: MouseEvent<HTMLAnchorElement>, mediaId: string) => void
   onFavorite: (id: string, favorite: boolean) => Promise<void>
+  pending: boolean
+  mutationsDisabled: boolean
   selectionMode: boolean
   selected: boolean
   onSelectedChange: (selected: boolean) => void
@@ -772,6 +1034,7 @@ function LibraryCoverCard({ item, onOpen, onFavorite, selectionMode, selected, o
     <article className="library-cover-card" data-selected={selected || undefined}>
       <a
         className="library-cover-link"
+        data-library-title-id={item.id}
         href={`#library/${encodeURIComponent(item.id)}`}
         onClick={(event) => {
           if (selectionMode) {
@@ -796,8 +1059,8 @@ function LibraryCoverCard({ item, onOpen, onFavorite, selectionMode, selected, o
           />
         </span>
       ) : null}
-      <Button className="library-cover-favorite" variant="secondary" size="icon" aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.id, item.favorite)}>
-        <HeartIcon className={item.favorite ? "heart-filled" : ""} />
+      <Button className="library-cover-favorite" variant="secondary" size="icon" disabled={pending || mutationsDisabled} aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.id, item.favorite)}>
+        {pending ? <LoaderCircleIcon className="animate-spin" /> : <HeartIcon className={item.favorite ? "heart-filled" : ""} />}
       </Button>
       <div className="library-cover-copy">
         <a href={`#library/${encodeURIComponent(item.id)}`} onClick={(event) => {
@@ -807,7 +1070,7 @@ function LibraryCoverCard({ item, onOpen, onFavorite, selectionMode, selected, o
             return
           }
           onOpen(event, item.id)
-        }}>{item.title}</a>
+        }} title={item.title}>{item.title}</a>
         <p>{formatYear(item.releaseDate)} · {item.type === "SHOW" ? `${watchedReleased} of ${releasedEpisodes.length} watched` : item.status === "WATCHED" ? "Watched" : "Not watched"}</p>
         {schedule ? <p className="library-cover-status"><CalendarDaysIcon aria-hidden="true" />{schedule.summary}</p> : null}
       </div>
@@ -815,20 +1078,22 @@ function LibraryCoverCard({ item, onOpen, onFavorite, selectionMode, selected, o
   )
 }
 
-function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onEpisodesWatched, onFavorite, onMovieWatched, onRemove }: {
+function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onEpisodesWatched, onFavorite, onMovieWatched, onRemove, pendingMutations, mutationsDisabled }: {
   item: LibraryItem
   defaultEpisodeSort: EpisodeSort
   onBack: () => void
   onEpisodeWatched: (id: string, watched: boolean) => Promise<void>
-  onEpisodesWatched: (ids: string[], watched: boolean) => Promise<void>
+  onEpisodesWatched: (ids: string[], watched: boolean) => Promise<WatchUpdate>
   onFavorite: (id: string, favorite: boolean) => Promise<void>
   onMovieWatched: (id: string, watched: boolean) => Promise<void>
   onRemove: (id: string) => Promise<void>
+  pendingMutations: ReadonlySet<string>
+  mutationsDisabled: boolean
 }) {
   const [selectedEpisodeIds, setSelectedEpisodeIds] = useState<Set<string>>(() => new Set())
   const selectionAnchorId = useRef<string | null>(null)
   const [bulkUpdating, setBulkUpdating] = useState(false)
-  const [removing, setRemoving] = useState(false)
+  const removing = pendingMutations.has(`remove:${item.id}`)
   const [removeOpen, setRemoveOpen] = useState(false)
   const [operationMessage, setOperationMessage] = useState<string | null>(null)
   const [episodeSort, setEpisodeSort] = useState<EpisodeSort>(defaultEpisodeSort)
@@ -846,6 +1111,8 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
     return [...groups.entries()]
   }, [orderedEpisodes])
   const releasedEpisodes = orderedEpisodes.filter((episode) => hasReleased(episode.airDate))
+  const episodeWritePending = releasedEpisodes.some((episode) => pendingMutations.has(`episode:${episode.id}`))
+  const bulkDisabled = mutationsDisabled || bulkUpdating || episodeWritePending
   const watchedReleased = releasedEpisodes.filter((episode) => episode.watched).length
   const allReleasedWatched = releasedEpisodes.length > 0 && watchedReleased === releasedEpisodes.length
   const movieWatched = item.status === "WATCHED"
@@ -900,50 +1167,34 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
     })
   }
 
-  async function updateSelectedEpisodes(watched: boolean) {
-    const episodeIds = [...selectedEpisodeIds]
-    if (episodeIds.length === 0) return
-    setBulkUpdating(true)
-    setOperationMessage(null)
-    try {
-      await onEpisodesWatched(episodeIds, watched)
-      clearEpisodeSelection()
-      setOperationMessage(`${episodeIds.length} ${episodeIds.length === 1 ? "episode" : "episodes"} marked ${watched ? "watched" : "not watched"}.`)
-    } catch (error) {
-      setOperationMessage(error instanceof ApiError ? error.message : "Episode update failed")
-    } finally {
-      setBulkUpdating(false)
+  async function updateEpisodes(watched: boolean, allAired = false) {
+    if (bulkDisabled) return
+    const episodeIds = releasedEpisodes
+      .filter((episode) => (allAired || selectedEpisodeIds.has(episode.id)) && episode.watched !== watched)
+      .map((episode) => episode.id)
+    if (episodeIds.length === 0) {
+      setOperationMessage(`Those episodes are already marked ${watched ? "watched" : "not watched"}.`)
+      return
     }
-  }
-
-  async function markAllReleasedWatched() {
-    const episodeIds = releasedEpisodes.filter((episode) => !episode.watched).map((episode) => episode.id)
-    if (episodeIds.length === 0) return
     setBulkUpdating(true)
     setOperationMessage(null)
     try {
-      await onEpisodesWatched(episodeIds, true)
-      clearEpisodeSelection()
-      setOperationMessage(`${episodeIds.length} ${episodeIds.length === 1 ? "episode" : "episodes"} marked watched across every aired season.`)
-    } catch (error) {
-      setOperationMessage(error instanceof ApiError ? error.message : "Episode update failed")
+      const outcome = await onEpisodesWatched(episodeIds, watched)
+      if (outcome.status === "incomplete") setOperationMessage(outcome.message)
+      if (outcome.status === "saved") {
+        clearEpisodeSelection()
+        const scope = allAired ? " across every aired season" : ""
+        setOperationMessage(`${episodeIds.length} ${episodeIds.length === 1 ? "episode" : "episodes"} marked ${watched ? "watched" : "not watched"}${scope}.`)
+      }
     } finally {
       setBulkUpdating(false)
     }
   }
 
   async function removeTitle() {
-    setRemoving(true)
-    setOperationMessage(null)
-    try {
-      await onRemove(item.id)
-      setRemoveOpen(false)
-      onBack()
-    } catch (error) {
-      setOperationMessage(error instanceof ApiError ? error.message : "Library removal failed")
-    } finally {
-      setRemoving(false)
-    }
+    if (mutationsDisabled || removing) return
+    setRemoveOpen(false)
+    await onRemove(item.id)
   }
 
   return (
@@ -955,7 +1206,7 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
         <MediaArtwork className="library-detail-poster" backdrop={item.poster || item.backdrop} title={item.title} />
         <div className="library-detail-copy">
           <Badge variant="secondary">{item.type === "SHOW" ? "TV show" : "Movie"} · {formatYear(item.releaseDate)}</Badge>
-          <h1 id="library-heading">{item.title}</h1>
+          <h1 id="library-heading" tabIndex={-1}>{item.title}</h1>
           <p className="library-detail-synopsis">{item.synopsis || "No synopsis is available yet."}</p>
           {item.type === "SHOW" ? (
             <>
@@ -973,16 +1224,16 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
             </a>
           ) : null}
           {item.type === "MOVIE" ? (
-            <Button variant={movieWatched ? "secondary" : "outline"} disabled={!movieReleased} onClick={() => onMovieWatched(item.id, !movieWatched)}>
-              {movieWatched ? <CheckIcon data-icon="inline-start" /> : null}
-              {movieReleased ? movieWatched ? "Watched" : "Mark watched" : "Not released"}
+            <Button variant={movieWatched ? "secondary" : "outline"} disabled={!movieReleased || mutationsDisabled || pendingMutations.has(`movie:${item.id}`)} onClick={() => onMovieWatched(item.id, !movieWatched)}>
+              {pendingMutations.has(`movie:${item.id}`) ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : movieWatched ? <CheckIcon data-icon="inline-start" /> : null}
+              {pendingMutations.has(`movie:${item.id}`) ? "Updating…" : movieReleased ? movieWatched ? "Watched" : "Mark watched" : "Not released"}
             </Button>
           ) : null}
-          <Button variant="outline" aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.id, item.favorite)}>
-            <HeartIcon data-icon="inline-start" className={item.favorite ? "heart-filled" : ""} />{item.favorite ? "Favorited" : "Favorite"}
+          <Button variant="outline" disabled={mutationsDisabled || pendingMutations.has(`favorite:${item.id}`)} aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.id, item.favorite)}>
+            {pendingMutations.has(`favorite:${item.id}`) ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : <HeartIcon data-icon="inline-start" className={item.favorite ? "heart-filled" : ""} />}{pendingMutations.has(`favorite:${item.id}`) ? "Updating…" : item.favorite ? "Favorited" : "Favorite"}
           </Button>
           <AlertDialog open={removeOpen} onOpenChange={setRemoveOpen}>
-            <AlertDialogTrigger render={<Button variant="ghost" />} aria-label={`Remove ${item.title} from library`}>
+            <AlertDialogTrigger disabled={mutationsDisabled || removing} render={<Button variant="ghost" />} aria-label={`Remove ${item.title} from library`}>
               <Trash2Icon data-icon="inline-start" />Remove
             </AlertDialogTrigger>
             <AlertDialogContent>
@@ -992,7 +1243,7 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction variant="destructive" disabled={removing} onClick={removeTitle}>{removing ? "Removing…" : "Remove title"}</AlertDialogAction>
+                <AlertDialogAction variant="destructive" disabled={mutationsDisabled || removing} onClick={removeTitle}>{removing ? "Removing…" : "Remove title"}</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
@@ -1021,9 +1272,9 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
               <Button size="sm" variant="ghost" disabled={bulkUpdating || selectedEpisodeIds.size === 0} onClick={clearEpisodeSelection}>Clear</Button>
               <p className="episode-range-hint">Shift-click to select a range</p>
               <div className="episode-bulk-actions">
-                <Button size="sm" variant="outline" disabled={bulkUpdating || releasedEpisodes.length === 0 || allReleasedWatched} onClick={markAllReleasedWatched}>Mark all aired watched</Button>
-                <Button size="sm" variant="outline" disabled={bulkUpdating || selectedEpisodeIds.size === 0} onClick={() => updateSelectedEpisodes(false)}>Mark not watched</Button>
-                <Button size="sm" disabled={bulkUpdating || selectedEpisodeIds.size === 0} onClick={() => updateSelectedEpisodes(true)}>
+                <Button size="sm" variant="outline" disabled={bulkDisabled || allReleasedWatched} onClick={() => updateEpisodes(true, true)}>Mark all aired watched</Button>
+                <Button size="sm" variant="outline" disabled={bulkDisabled || selectedEpisodeIds.size === 0} onClick={() => updateEpisodes(false)}>Mark not watched</Button>
+                <Button size="sm" disabled={bulkDisabled || selectedEpisodeIds.size === 0} onClick={() => updateEpisodes(true)}>
                   {bulkUpdating ? <LoaderCircleIcon data-icon="inline-start" className="animate-spin" /> : <CheckIcon data-icon="inline-start" />}
                   Mark watched
                 </Button>
@@ -1054,6 +1305,8 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
                     selected={selectedEpisodeIds.has(episode.id)}
                     onSelectedChange={(selected, extendRange) => toggleEpisodeSelection(episode.id, selected, extendRange)}
                     onWatched={onEpisodeWatched}
+                    pending={pendingMutations.has(`episode:${episode.id}`)}
+                    mutationsDisabled={mutationsDisabled}
                   />
                 ))}
               </div>
@@ -1066,11 +1319,13 @@ function LibraryDetail({ item, defaultEpisodeSort, onBack, onEpisodeWatched, onE
   )
 }
 
-function EpisodeRow({ episode, selected, onSelectedChange, onWatched }: {
+function EpisodeRow({ episode, selected, onSelectedChange, onWatched, pending, mutationsDisabled }: {
   episode: Episode
   selected: boolean
   onSelectedChange: (selected: boolean, extendRange: boolean) => void
   onWatched: (id: string, watched: boolean) => Promise<void>
+  pending: boolean
+  mutationsDisabled: boolean
 }) {
   const released = hasReleased(episode.airDate)
   const extendRange = useRef(false)
@@ -1090,56 +1345,68 @@ function EpisodeRow({ episode, selected, onSelectedChange, onWatched }: {
       <span className="episode-number">S{episode.season} E{episode.number}</span>
       <div><h5>{episode.title}</h5><time dateTime={episode.airDate}>{formatDate(episode.airDate)}{episode.runtime > 0 ? ` · ${episode.runtime} min` : ""}</time></div>
       <Badge variant={episode.watched ? "secondary" : "outline"}>{episode.watched ? "Watched" : released ? isRecent(episode.airDate) ? "New" : "Available" : "Upcoming"}</Badge>
-      <Button size="sm" variant={episode.watched ? "secondary" : "outline"} disabled={!released} onClick={() => onWatched(episode.id, !episode.watched)}>
-        {episode.watched ? <CheckIcon data-icon="inline-start" /> : null}
-        {released ? episode.watched ? "Watched" : "Mark watched" : "Not aired"}
+      <Button size="sm" variant={episode.watched ? "secondary" : "outline"} disabled={!released || mutationsDisabled || pending} onClick={() => onWatched(episode.id, !episode.watched)}>
+        {pending ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : episode.watched ? <CheckIcon data-icon="inline-start" /> : null}
+        {pending ? "Updating…" : released ? episode.watched ? "Watched" : "Mark watched" : "Not aired"}
       </Button>
     </article>
   )
 }
 
-function ReleaseList({ items, onWatched }: { items: ReleaseItem[]; onWatched: (item: ReleaseItem) => Promise<void> }) {
+function ReleaseList({ items, onWatched, pendingMutations, mutationsDisabled }: {
+  items: ReleaseItem[]
+  onWatched: (item: ReleaseItem) => Promise<void>
+  pendingMutations: ReadonlySet<string>
+  mutationsDisabled: boolean
+}) {
   return (
     <div className="release-list">
-      {items.map((item) => (
+      {items.map((item) => {
+        const key = item.kind === "EPISODE" ? `episode:${item.id}` : `movie:${item.mediaId}`
+        const pending = pendingMutations.has(key)
+        return (
         <article className="release-row" key={`${item.kind}:${item.id}`}>
           <MediaArtwork className="upcoming-art" backdrop={item.backdrop} title={item.title} />
           <div className="upcoming-copy">
-            <h3>{item.title}</h3>
+            <h3 title={item.title}>{item.title}</h3>
             <p>{item.detail}</p>
             <time dateTime={item.date}>{formatDate(item.date)}</time>
           </div>
-          <Button size="sm" variant={item.watched ? "secondary" : "outline"} onClick={() => onWatched(item)}>
-            {item.watched ? <CheckIcon data-icon="inline-start" /> : null}{item.watched ? "Watched" : "Mark watched"}
+          <Button size="sm" variant={item.watched ? "secondary" : "outline"} disabled={mutationsDisabled || pending} onClick={() => onWatched(item)}>
+            {pending ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" /> : item.watched ? <CheckIcon data-icon="inline-start" /> : null}{pending ? "Updating…" : item.watched ? "Watched" : "Mark watched"}
           </Button>
         </article>
-      ))}
+        )
+      })}
       {items.length === 0 ? <p className="empty-copy">No tracked titles were released in the last 30 days.</p> : null}
     </div>
   )
 }
 
-function UpcomingPanel({ items, onFavorite }: {
+function UpcomingPanel({ items, onFavorite, pendingMutations, mutationsDisabled }: {
   items: UpcomingItem[]
   onFavorite: (id: string, favorite: boolean) => Promise<void>
+  pendingMutations: ReadonlySet<string>
+  mutationsDisabled: boolean
 }) {
   return (
     <section className="upcoming-panel" aria-labelledby="upcoming-heading">
       <SectionHeading id="upcoming-heading">Coming next</SectionHeading>
       <div className="timeline">
-        {items.map((item) => <UpcomingRow key={item.id} item={item} onFavorite={onFavorite} />)}
+        {items.map((item) => <UpcomingRow key={item.id} item={item} onFavorite={onFavorite} pending={pendingMutations.has(`favorite:${item.mediaId}`)} mutationsDisabled={mutationsDisabled} />)}
         {items.length === 0 ? <p className="empty-copy">No upcoming releases are scheduled.</p> : null}
       </div>
     </section>
   )
 }
 
-function ReleaseWindowGrid({ items, onFavorite, onEpisodeWatched, onOpen, updatingEpisodeId, referenceDate, emptyMessage }: {
+function ReleaseWindowGrid({ items, onFavorite, onEpisodeWatched, onOpen, pendingMutations, mutationsDisabled, referenceDate, emptyMessage }: {
   items: UpcomingItem[]
   onFavorite: (id: string, favorite: boolean) => Promise<void>
   onEpisodeWatched: (item: UpcomingItem) => Promise<void>
   onOpen: (event: MouseEvent<HTMLAnchorElement>, mediaId: string) => void
-  updatingEpisodeId: string | null
+  pendingMutations: ReadonlySet<string>
+  mutationsDisabled: boolean
   referenceDate: Date
   emptyMessage: string
 }) {
@@ -1147,6 +1414,8 @@ function ReleaseWindowGrid({ items, onFavorite, onEpisodeWatched, onOpen, updati
     <div className="release-window-grid">
       {items.map((item) => {
         const relative = formatReleaseDistance(item.date, referenceDate)
+        const favoritePending = pendingMutations.has(`favorite:${item.mediaId}`)
+        const episodePending = pendingMutations.has(`episode:${item.id}`)
         return (
           <article className="release-window-card" data-period={relative.period} key={item.id}>
             <a className="release-window-card-link" href={`#library/${encodeURIComponent(item.mediaId)}`} onClick={(event) => onOpen(event, item.mediaId)} aria-label={`Open ${item.title}`}>
@@ -1156,25 +1425,25 @@ function ReleaseWindowGrid({ items, onFavorite, onEpisodeWatched, onOpen, updati
               </div>
               <div className="release-window-copy">
                 <time dateTime={item.date}>{formatWeekdayDate(item.date)}</time>
-                <h2>{item.title}</h2>
+                <h2 title={item.title}>{item.title}</h2>
                 <p>{item.detail}</p>
               </div>
             </a>
-            <Button className="release-window-favorite" variant="ghost" size="icon" aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.mediaId, item.favorite)}>
-              <HeartIcon className={item.favorite ? "heart-filled" : ""} />
+            <Button className="release-window-favorite" variant="ghost" size="icon" disabled={mutationsDisabled || favoritePending} aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.mediaId, item.favorite)}>
+              {favoritePending ? <LoaderCircleIcon className="animate-spin" /> : <HeartIcon className={item.favorite ? "heart-filled" : ""} />}
             </Button>
             {item.kind === "EPISODE" && hasReleased(item.date) ? (
               <div className="release-window-card-actions">
                 <Button
                   size="sm"
                   variant={item.watched ? "secondary" : "outline"}
-                  disabled={updatingEpisodeId !== null}
+                  disabled={mutationsDisabled || episodePending}
                   onClick={() => onEpisodeWatched(item)}
                 >
-                  {updatingEpisodeId === item.id
+                  {episodePending
                     ? <LoaderCircleIcon className="animate-spin" data-icon="inline-start" />
                     : item.watched ? <CheckIcon data-icon="inline-start" /> : null}
-                  {updatingEpisodeId === item.id ? "Updating…" : item.watched ? "Watched" : "Mark watched"}
+                  {episodePending ? "Updating…" : item.watched ? "Watched" : "Mark watched"}
                 </Button>
               </div>
             ) : null}
@@ -1190,15 +1459,20 @@ function SectionHeading({ id, children }: { id: string; children: string }) {
   return <h2 id={id} className="section-heading">{children} <ChevronRightIcon aria-hidden="true" /></h2>
 }
 
-function UpcomingRow({ item, onFavorite }: { item: UpcomingItem; onFavorite: (id: string, favorite: boolean) => Promise<void> }) {
+function UpcomingRow({ item, onFavorite, pending, mutationsDisabled }: {
+  item: UpcomingItem
+  onFavorite: (id: string, favorite: boolean) => Promise<void>
+  pending: boolean
+  mutationsDisabled: boolean
+}) {
   const date = new Date(item.date)
   return (
     <article className="upcoming-row">
       <time dateTime={item.date}><span>{date.toLocaleDateString(undefined, { weekday: "short", timeZone: "UTC" })}</span>{date.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" })}</time>
       <div className="timeline-dot" aria-hidden="true" /><MediaArtwork className="upcoming-art" backdrop={item.backdrop} title={item.title} />
-      <div className="upcoming-copy"><h3>{item.title}</h3><Badge variant="secondary">{item.detail}</Badge></div>
-      <Button variant="ghost" size="icon" aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.mediaId, item.favorite)}>
-        <HeartIcon className={item.favorite ? "heart-filled" : ""} />
+      <div className="upcoming-copy"><h3 title={item.title}>{item.title}</h3><Badge variant="secondary">{item.detail}</Badge></div>
+      <Button variant="ghost" size="icon" disabled={mutationsDisabled || pending} aria-label={`${item.favorite ? "Remove" : "Add"} ${item.title} ${item.favorite ? "from" : "to"} favorites`} onClick={() => onFavorite(item.mediaId, item.favorite)}>
+        {pending ? <LoaderCircleIcon className="animate-spin" /> : <HeartIcon className={item.favorite ? "heart-filled" : ""} />}
       </Button>
     </article>
   )

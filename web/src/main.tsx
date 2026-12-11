@@ -7,7 +7,7 @@ import { ThemeProvider } from "@/components/theme-provider.tsx"
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ThemeProvider defaultTheme="dark" storageKey="telly-theme">
+    <ThemeProvider storageKey="telly-theme">
       <App />
     </ThemeProvider>
   </StrictMode>

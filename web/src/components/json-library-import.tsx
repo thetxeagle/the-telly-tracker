@@ -27,14 +27,15 @@ type ReviewItem = JsonLibraryImportItem & {
 
 type JsonLibraryImportProps = {
   imported: Set<string>
-  importing: string | null
+  importing: ReadonlySet<string>
+  mutationsDisabled: boolean
   onTrack: (result: ProviderSearchResult) => Promise<void>
 }
 
 const MAX_FILE_SIZE = 2 * 1024 * 1024
 const SEARCH_BATCH_SIZE = 25
 
-export function JsonLibraryImport({ imported, importing, onTrack }: JsonLibraryImportProps) {
+export function JsonLibraryImport({ imported, importing, mutationsDisabled, onTrack }: JsonLibraryImportProps) {
   const inputRef = useRef<HTMLInputElement>(null)
   const generationRef = useRef(0)
   const [fileName, setFileName] = useState("")
@@ -163,7 +164,7 @@ export function JsonLibraryImport({ imported, importing, onTrack }: JsonLibraryI
         <div className="json-import-title">
           <span className="json-import-icon" aria-hidden="true"><FileJsonIcon /></span>
           <div>
-            <h3 id="json-import-heading">Import a title list</h3>
+            <h2 id="json-import-heading">Import a title list</h2>
             <p>Upload JSON, review TMDB matches in batches, then choose exactly what gets tracked.</p>
           </div>
         </div>
@@ -223,7 +224,7 @@ export function JsonLibraryImport({ imported, importing, onTrack }: JsonLibraryI
                 <div className="json-import-matches">
                   {item.results.map((result) => {
                     const key = `${result.type}:${result.tmdbId}`
-                    const pending = importing === key
+                    const pending = importing.has(key)
                     const complete = result.inLibrary || imported.has(key)
                     return (
                       <div className="json-import-match" key={key}>
@@ -235,7 +236,7 @@ export function JsonLibraryImport({ imported, importing, onTrack }: JsonLibraryI
                           </Badge>
                           <strong>{result.title}</strong>
                         </div>
-                        <Button size="sm" variant={complete ? "secondary" : "outline"} disabled={pending || complete} onClick={() => onTrack(result)}>
+                        <Button size="sm" variant={complete ? "secondary" : "outline"} disabled={mutationsDisabled || pending || complete} onClick={() => onTrack(result)}>
                           {pending ? <LoaderCircleIcon data-icon="inline-start" className="animate-spin" /> : complete ? <CheckIcon data-icon="inline-start" /> : <DownloadIcon data-icon="inline-start" />}
                           {pending ? "Adding" : complete ? "Tracked" : "Track title"}
                         </Button>

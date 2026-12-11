@@ -27,6 +27,7 @@
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
     "nodemailer": "^10.0.11",
+    "openid-client": "^6.9.1",
     "otpauth": "^9.5.2",
     "qrcode": "^1.5.4",
     "zod": "^4.1.11"

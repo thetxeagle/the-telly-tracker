@@ -4,9 +4,57 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
+### Added
+
+- Download and restore a personal library backup from Account settings, including favorites, tracking statuses, and episode watch history.
+- Support assigning SSO access and roles with OIDC provider groups. Local accounts retain independent sign-in and role management.
+- Let operators set the provider name displayed on the SSO button with `SSO_NAME`. The setup guide includes a generic label and a Pocket ID group example.
+- Add optional OpenID Connect sign-in alongside local sign-in. First-time SSO users with a verified email are provisioned as members under the current registration policy.
+- Let administrators promote or demote accounts from **Administration → Users**. Role changes revoke the affected sessions and preserve local administrator recovery.
+
+### Changed
+
+- Refresh the README gallery with current desktop and mobile views, including the example SSO sign-in and the library backup panel.
+- Update the deployment examples to use the public `ghcr.io/thetxeagle/the-telly-tracker:v0.4.1` image.
+- Use Instrument Sans as the default typeface for interface text, forms, and controls.
+- Compact the Library tracking summary into one panel with the original coral icons, so search, filters, and the beginning of the collection fit on a 390 px phone viewport.
+- Let long Library and release titles use two lines and expose their full text on hover instead of reducing them to a single clipped line.
+- Increased compact phone action targets to 40px while preserving the denser desktop control sizing.
+- Increased phone text-input and select targets to 40px without changing desktop form density.
+- Increased phone provider-credit link targets to 40px while preserving compact desktop attribution.
+- Prioritized single-title discovery and moved occasional JSON title-list imports behind a keyboard-accessible disclosure that preserves in-progress review state.
+- Made the existing dark visual design explicit by removing the undocumented `D` theme shortcut, normalizing only the stale theme preference, and suppressing spatial/overlay/loading motion when reduced motion is requested.
+
 ### Fixed
 
+- Match the Password form’s spacing above the fields and before the action bar to the other Account settings cards.
+- Wrap long SSO provider names inside the sign-in button on narrow screens.
+- Give empty Home and Library views a keyboard-accessible link to Discover, and let users clear search and type filters when a populated Library has no matches.
+
+- Show sign-out failures with a keyboard-accessible retry and ignore duplicate logout requests while sign-out is pending.
+
+- Pause Dashboard writes while data is stale, report confirmed progress in interrupted bulk updates, and reconcile accepted writes before offering another action.
+
+- Let Account settings recover from a failed load in place and avoid showing unverified security settings as disabled.
+
+- Show passkey removal and calendar confirmation errors inside the open dialog, with retry and keyboard focus restoration.
+
+- Let phone episode actions wrap onto additional rows so their full labels and icons stay inside each button.
+
+- Kept the latest dashboard refresh in control when updates overlap and prevented delayed responses from reopening a signed-out session.
+
+- Restored second-level section headings in Account and Discover without changing their visual hierarchy.
+- Made horizontally scrolling Admin tables keyboard-focusable, labeled, and visibly explained on phone layouts.
+- Contained the Admin section tabs at 320px while preserving local tab and table scrolling plus keyboard access to every section.
+- Restored keyboard orientation across dashboard view changes with a visible skip link, focused destination headings, native modifier-click behavior, and Library title focus restoration.
+- Added per-item pending, failure, and retry feedback to favorites, individual watch-state changes, and catalog additions while keeping unrelated controls usable and preventing duplicate rapid submissions.
+- Distinguished service and refresh failures from genuine signed-out sessions, added in-page retry, and preserved last-confirmed dashboard data when a refresh cannot complete.
+- Kept dialogs and confirmation prompts inside short viewports with one scrollable region, including a top-focused recovery-code dialog whose actions remain reachable by touch and keyboard.
+- Increased enabled primary-control text contrast from approximately 2.91:1 to 6.52:1 while retaining the coral brand color and a distinct compliant hover/focus treatment.
 - Prevented the final letter of the shared Telly Tracker wordmark from being clipped when browsers substitute a wider serif font.
+
 
 ## [0.3.0] - 2026-11-01
 

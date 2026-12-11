@@ -13,7 +13,7 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server"
-import { createHash, randomBytes } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { z } from "zod"
@@ -32,6 +32,7 @@ import {
   MediaIdentityTypeConflictError,
 } from "./catalog/media-identity.js"
 import { findDuplicateLibraryGroups, markTrackedSearchResults } from "./library-matching.js"
+import { libraryBackupRouter, visibleMedia } from "./library-backup.js"
 import { bulkEpisodeLimit, bulkProgressSchema, progressSchema } from "./episode-progress.js"
 import { parseConfig } from "./config.js"
 import { ProviderHttpError, ProviderResponseError } from "./providers/http-client.js"
@@ -44,7 +45,8 @@ import {
   unwatchedReleasePageSize,
 } from "./release-pagination.js"
 import { isInReleaseWindow } from "./release-window.js"
-import { shouldGrantAdministrator } from "./registration-policy.js"
+import { consumeInvitation, hashInvitationToken, lockAppSettings, shouldGrantAdministrator } from "./registration-policy.js"
+import { oidcRouter } from "./oidc.js"
 import { createHelmetOptions } from "./security-headers.js"
 import { createPasskeyCeremony, hashPasskeyCeremonyToken, passkeyRelyingParty } from "./passkeys.js"
 import { encryptSmtpPassword, publicSmtpSettings, sendSmtpMail, verifySmtp } from "./smtp.js"
@@ -68,6 +70,7 @@ import {
 const prisma = new PrismaClient()
 export const app = express()
 const config = parseConfig(process.env)
+const oidcRolePolicy = config.oidc?.groupMapping?.policy ?? null
 const relyingParty = passkeyRelyingParty(config.webOrigin)
 const catalogService = config.tmdbAccessToken
   ? new CatalogService({
@@ -106,8 +109,9 @@ app.use(
     credentials: true,
   })
 )
-app.use(express.json({ limit: "32kb" }))
 app.use(cookieParser())
+app.use("/api/library/backup", authenticate, libraryBackupRouter(prisma))
+app.use(express.json({ limit: "32kb" }))
 
 const credentialsSchema = z.object({
   email: z.email().transform((value) => value.toLowerCase()),
@@ -123,6 +127,7 @@ const registerSchema = credentialsSchema.extend({
   inviteToken: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 })
 const registrationModeSchema = z.object({ mode: z.enum(["OPEN", "INVITE_ONLY", "CLOSED"]) })
+const userRoleSchema = z.object({ isAdmin: z.boolean() }).strict()
 const invitationSchema = z.object({
   email: z.email().transform((value) => value.toLowerCase()),
   expiresInDays: z.number().int().min(1).max(30).default(7),
@@ -203,6 +208,8 @@ function clearSession(response: Response) {
   response.clearCookie("telly_session", { path: "/" })
 }
 
+app.use("/api/auth/oidc", oidcRouter(prisma, config, setSession))
+
 function calendarStatus(user: { id: string; calendarFeedEnabled: boolean; calendarFeedVersion: number }) {
   if (!user.calendarFeedEnabled || user.calendarFeedVersion < 1) {
     return { enabled: false, url: null }
@@ -222,9 +229,16 @@ async function authenticate(request: Request, response: Response, next: NextFunc
     if (typeof payload === "string" || typeof payload.sub !== "string" || !Number.isInteger(payload.sv)) {
       throw new Error("Invalid session payload")
     }
-    const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { sessionVersion: true } })
+    const user = await prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: { sessionVersion: true, isAdmin: true, oidcSubject: true, oidcRolePolicy: true },
+    })
     if (!user || user.sessionVersion !== payload.sv) throw new Error("Session has been revoked")
+    if (user.oidcSubject !== null && user.oidcRolePolicy !== oidcRolePolicy) throw new Error("OIDC role policy changed")
     response.locals.userId = payload.sub
+    response.locals.sessionVersion = user.sessionVersion
+    response.locals.isAdmin = user.isAdmin
+    response.locals.usesSso = user.oidcSubject !== null
     next()
   } catch {
     clearSession(response)
@@ -232,13 +246,17 @@ async function authenticate(request: Request, response: Response, next: NextFunc
   }
 }
 
-async function requireAdmin(_request: Request, response: Response, next: NextFunction) {
-  const user = await prisma.user.findUnique({
-    where: { id: response.locals.userId as string },
-    select: { isAdmin: true },
-  })
-  if (!user?.isAdmin) {
+function requireAdmin(_request: Request, response: Response, next: NextFunction) {
+  if (!response.locals.isAdmin) {
     response.status(403).json({ error: "Administrator access required" })
+    return
+  }
+  next()
+}
+
+function requireLocalAccount(_request: Request, response: Response, next: NextFunction) {
+  if (response.locals.usesSso) {
+    response.status(403).json({ error: "Manage sign-in security with your single sign-on provider" })
     return
   }
   next()
@@ -247,10 +265,6 @@ async function requireAdmin(_request: Request, response: Response, next: NextFun
 async function getRegistrationMode() {
   const settings = await prisma.appSettings.findUnique({ where: { id: "global" }, select: { registrationMode: true } })
   return settings?.registrationMode ?? "OPEN"
-}
-
-function hashInvitationToken(token: string) {
-  return createHash("sha256").update(token).digest("hex")
 }
 
 type FactorUser = {
@@ -326,6 +340,8 @@ app.get("/api/setup/status", async (_request, response) => {
   response.json({
     requiresOwner: !firstUser,
     setupComplete: Boolean(firstUser) && settings.setupComplete,
+    oidcEnabled: Boolean(config.oidc && firstUser && settings.setupComplete),
+    ssoName: config.oidc?.name ?? null,
     smtp: {
       source: config.smtpEnvironment ? "environment" : "database",
       enabled: config.smtpEnvironment?.enabled ?? settings.smtpEnabled,
@@ -343,8 +359,7 @@ app.post("/api/auth/register", async (request, response) => {
   const passwordHash = await bcrypt.hash(parsed.data.password, 12)
   try {
     const user = await prisma.$transaction(async (transaction) => {
-      await transaction.appSettings.upsert({ where: { id: "global" }, update: {}, create: { id: "global" } })
-      await transaction.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "AppSettings" WHERE "id" = 'global' FOR UPDATE`
+      await lockAppSettings(transaction)
       const [settings, existingUser, firstUser] = await Promise.all([
         transaction.appSettings.findUniqueOrThrow({ where: { id: "global" } }),
         transaction.user.findUnique({ where: { email: parsed.data.email }, select: { id: true } }),
@@ -352,28 +367,20 @@ app.post("/api/auth/register", async (request, response) => {
       ])
       if (existingUser) throw new RegistrationPolicyError("An account already uses that email", 409)
       const firstAccount = !firstUser
-      let invitation: { id: string } | null = null
       if (!firstAccount) {
         if (settings.registrationMode === "CLOSED") throw new RegistrationPolicyError("New account registration is closed", 403)
         if (parsed.data.inviteToken) {
-          const candidate = await transaction.invitation.findUnique({
-            where: { tokenHash: hashInvitationToken(parsed.data.inviteToken) },
-            select: { id: true, email: true, expiresAt: true, usedAt: true },
-          })
-          if (!candidate || candidate.email !== parsed.data.email || candidate.usedAt || candidate.expiresAt <= new Date()) {
+          if (!(await consumeInvitation(transaction, parsed.data.email, hashInvitationToken(parsed.data.inviteToken)))) {
             throw new RegistrationPolicyError("Invitation is invalid, expired, or belongs to another email", 403)
           }
-          invitation = candidate
         } else if (settings.registrationMode === "INVITE_ONLY" && !bootstrapAdmin) {
           throw new RegistrationPolicyError("A valid invitation is required", 403)
         }
       }
-      const created = await transaction.user.create({
+      return transaction.user.create({
         data: { name: parsed.data.name, email: parsed.data.email, passwordHash, isAdmin: shouldGrantAdministrator(firstAccount, bootstrapAdmin) },
         select: { id: true, name: true, email: true, isAdmin: true, sessionVersion: true },
       })
-      if (invitation) await transaction.invitation.update({ where: { id: invitation.id }, data: { usedAt: new Date() } })
-      return created
     })
     setSession(response, user.id, user.sessionVersion)
     response.status(201).json({ user: { id: user.id, name: user.name, email: user.email, isAdmin: user.isAdmin } })
@@ -395,7 +402,7 @@ app.post("/api/auth/password-reset/request", async (request, response) => {
 
   const now = new Date()
   const [user, settings] = await Promise.all([
-    prisma.user.findUnique({ where: { email: parsed.data.email }, select: { id: true, email: true } }),
+    prisma.user.findUnique({ where: { email: parsed.data.email, passwordHash: { not: null } }, select: { id: true, email: true } }),
     getAppSettings(),
     prisma.passwordResetToken.deleteMany({ where: { expiresAt: { lte: now } } }),
   ])
@@ -456,7 +463,7 @@ app.post("/api/auth/password-reset", async (request, response) => {
     where: { tokenHash },
     include: { user: { select: { id: true, passwordHash: true } } },
   })
-  if (!reset || reset.usedAt || reset.expiresAt <= new Date()) {
+  if (!reset?.user.passwordHash || reset.usedAt || reset.expiresAt <= new Date()) {
     response.status(410).json({ error: "That password reset link is invalid or has expired" })
     return
   }
@@ -496,7 +503,7 @@ app.post("/api/auth/login", async (request, response) => {
     return
   }
   let user = await prisma.user.findUnique({ where: { email: parsed.data.email } })
-  if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+  if (!user?.passwordHash || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
     response.status(401).json({ error: "Email or password is incorrect" })
     return
   }
@@ -590,7 +597,7 @@ app.post("/api/auth/passkey", async (request, response) => {
     })
     if (updatedCredential.count !== 1) throw new Error("Passkey assertion was already consumed")
     let user = passkey.user
-    if (!user.isAdmin && config.adminEmails.includes(user.email)) {
+    if (user.passwordHash && !user.isAdmin && config.adminEmails.includes(user.email)) {
       user = await prisma.user.update({ where: { id: user.id }, data: { isAdmin: true } })
     }
     setSession(response, user.id, user.sessionVersion)
@@ -740,6 +747,7 @@ app.get("/api/account/security", authenticate, async (_request, response) => {
   ])
   response.json({
     email: user.email,
+    usesSso: response.locals.usesSso as boolean,
     totpEnabled: Boolean(user.totpEnabledAt),
     totpEnabledAt: user.totpEnabledAt,
     recoveryCodesRemaining,
@@ -749,7 +757,7 @@ app.get("/api/account/security", authenticate, async (_request, response) => {
   })
 })
 
-app.post("/api/account/passkeys/options", authenticate, async (_request, response) => {
+app.post("/api/account/passkeys/options", authenticate, requireLocalAccount, async (_request, response) => {
   const userId = response.locals.userId as string
   const user = await prisma.user.findUniqueOrThrow({
     where: { id: userId },
@@ -787,7 +795,7 @@ app.post("/api/account/passkeys/options", authenticate, async (_request, respons
   response.json({ options, ceremonyToken: ceremony.token, expiresAt: ceremony.expiresAt })
 })
 
-app.post("/api/account/passkeys", authenticate, async (request, response) => {
+app.post("/api/account/passkeys", authenticate, requireLocalAccount, async (request, response) => {
   const parsed = passkeyCeremonySchema.safeParse(request.body)
   if (!parsed.success) {
     response.status(400).json({ error: "That passkey registration request is invalid" })
@@ -864,7 +872,7 @@ app.patch("/api/account/preferences", authenticate, async (request, response) =>
   response.json(user)
 })
 
-app.put("/api/account/password", authenticate, async (request, response) => {
+app.put("/api/account/password", authenticate, requireLocalAccount, async (request, response) => {
   const parsed = passwordChangeSchema.safeParse(request.body)
   if (!parsed.success) {
     response.status(400).json({ error: "Enter your current password and a new password between 8 and 72 characters" })
@@ -872,7 +880,7 @@ app.put("/api/account/password", authenticate, async (request, response) => {
   }
   const userId = response.locals.userId as string
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } })
-  if (!(await bcrypt.compare(parsed.data.currentPassword, user.passwordHash))) {
+  if (!user.passwordHash || !(await bcrypt.compare(parsed.data.currentPassword, user.passwordHash))) {
     response.status(401).json({ error: "Current password is incorrect" })
     return
   }
@@ -926,7 +934,7 @@ app.delete("/api/account/calendar", authenticate, async (_request, response) => 
   response.status(204).end()
 })
 
-app.post("/api/account/totp/enrollment", authenticate, async (_request, response) => {
+app.post("/api/account/totp/enrollment", authenticate, requireLocalAccount, async (_request, response) => {
   const userId = response.locals.userId as string
   const user = await prisma.user.findUniqueOrThrow({
     where: { id: userId },
@@ -947,7 +955,7 @@ app.post("/api/account/totp/enrollment", authenticate, async (_request, response
   response.json({ secret: enrollment.secret, uri: enrollment.uri, qrCodeDataUrl: enrollment.qrCodeDataUrl })
 })
 
-app.post("/api/account/totp/confirm", authenticate, async (request, response) => {
+app.post("/api/account/totp/confirm", authenticate, requireLocalAccount, async (request, response) => {
   const parsed = totpCodeSchema.safeParse(request.body)
   if (!parsed.success) {
     response.status(400).json({ error: "Enter the 6-digit code from your authenticator" })
@@ -999,7 +1007,7 @@ app.post("/api/account/totp/confirm", authenticate, async (request, response) =>
   response.json({ recoveryCodes })
 })
 
-app.post("/api/account/totp/recovery-codes", authenticate, async (request, response) => {
+app.post("/api/account/totp/recovery-codes", authenticate, requireLocalAccount, async (request, response) => {
   const parsed = protectedFactorSchema.safeParse(request.body)
   if (!parsed.success) {
     response.status(400).json({ error: "Enter your password and current authenticator or recovery code" })
@@ -1007,7 +1015,7 @@ app.post("/api/account/totp/recovery-codes", authenticate, async (request, respo
   }
   const userId = response.locals.userId as string
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } })
-  if (!(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+  if (!user.passwordHash || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
     response.status(401).json({ error: "Password is incorrect" })
     return
   }
@@ -1028,7 +1036,7 @@ app.post("/api/account/totp/recovery-codes", authenticate, async (request, respo
   response.json({ recoveryCodes })
 })
 
-app.delete("/api/account/totp", authenticate, async (request, response) => {
+app.delete("/api/account/totp", authenticate, requireLocalAccount, async (request, response) => {
   const parsed = protectedFactorSchema.safeParse(request.body)
   if (!parsed.success) {
     response.status(400).json({ error: "Enter your password and current authenticator or recovery code" })
@@ -1036,7 +1044,7 @@ app.delete("/api/account/totp", authenticate, async (request, response) => {
   }
   const userId = response.locals.userId as string
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } })
-  if (!(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+  if (!user.passwordHash || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
     response.status(401).json({ error: "Password is incorrect" })
     return
   }
@@ -1068,7 +1076,7 @@ app.get("/api/admin/overview", authenticate, requireAdmin, async (_request, resp
   const [settings, users, invitations] = await Promise.all([
     getAppSettings(),
     prisma.user.findMany({
-      select: { id: true, name: true, email: true, isAdmin: true, createdAt: true, totpEnabledAt: true },
+      select: { id: true, name: true, email: true, isAdmin: true, createdAt: true, totpEnabledAt: true, oidcSubject: true, oidcRolePolicy: true },
       orderBy: { createdAt: "desc" },
       take: 200,
     }),
@@ -1083,7 +1091,12 @@ app.get("/api/admin/overview", authenticate, requireAdmin, async (_request, resp
     registrationMode: settings.registrationMode,
     setupComplete: settings.setupComplete,
     smtp: publicSmtpSettings(settings, config.smtpEnvironment),
-    users,
+    users: users.map(({ oidcSubject, oidcRolePolicy: userPolicy, ...user }) => ({
+      ...user,
+      isAdmin: user.isAdmin && (oidcSubject === null || userPolicy === oidcRolePolicy),
+      usesSso: oidcSubject !== null,
+      roleManaged: oidcSubject !== null ? oidcRolePolicy !== null : user.isAdmin && config.adminEmails.includes(user.email),
+    })),
     invitations,
   })
 })
@@ -1222,6 +1235,56 @@ app.delete("/api/admin/invitations/:invitationId", authenticate, requireAdmin, a
   response.status(204).end()
 })
 
+app.patch("/api/admin/users/:userId/role", authenticate, requireAdmin, async (request, response) => {
+  const userId = z.string().min(1).max(128).safeParse(request.params.userId)
+  const parsed = userRoleSchema.safeParse(request.body)
+  if (!userId.success || !parsed.success) {
+    response.status(400).json({ error: "Choose a user and a valid role" })
+    return
+  }
+  const actorId = response.locals.userId as string
+  if (userId.data === actorId) {
+    response.status(409).json({ error: "You cannot change your own role" })
+    return
+  }
+  const { isAdmin } = parsed.data
+  const result = await prisma.$transaction(async (transaction) => {
+    await lockAppSettings(transaction)
+    const [actor, target] = await Promise.all([
+      transaction.user.findUnique({ where: { id: actorId }, select: { isAdmin: true, sessionVersion: true } }),
+      transaction.user.findUnique({ where: { id: userId.data }, select: { id: true, email: true, isAdmin: true, oidcSubject: true, oidcRolePolicy: true } }),
+    ])
+    if (!actor?.isAdmin || actor.sessionVersion !== response.locals.sessionVersion) {
+      return { status: 403, error: "Administrator access required" }
+    }
+    if (!target) return { status: 404, error: "User not found" }
+    if (target.oidcSubject !== null && oidcRolePolicy !== null) {
+      return { status: 409, error: "This role is managed by your single sign-on provider’s groups" }
+    }
+    if (target.isAdmin === isAdmin && target.oidcRolePolicy === null) return { status: 200 }
+    if (!isAdmin && target.oidcSubject === null) {
+      if (config.adminEmails.includes(target.email)) {
+        return { status: 409, error: "This administrator role is managed by ADMIN_EMAILS" }
+      }
+      const otherLocalAdmin = await transaction.user.findFirst({
+        where: { id: { not: target.id }, isAdmin: true, oidcSubject: null, passwordHash: { not: null } },
+        select: { id: true },
+      })
+      if (!otherLocalAdmin) return { status: 409, error: "Keep at least one administrator with a local account" }
+    }
+    await transaction.user.update({
+      where: { id: target.id },
+      data: { isAdmin, oidcRolePolicy: null, sessionVersion: { increment: 1 } },
+    })
+    return { status: 200 }
+  })
+  if (result.error) {
+    response.status(result.status).json({ error: result.error })
+    return
+  }
+  response.json({ id: userId.data, isAdmin })
+})
+
 app.delete("/api/admin/users/:userId/totp", authenticate, requireAdmin, async (request, response) => {
   const userId = request.params.userId
   const administratorId = response.locals.userId as string
@@ -1262,7 +1325,7 @@ app.get("/api/dashboard", authenticate, async (_request, response) => {
       orderBy: { updatedAt: "desc" },
     }),
     prisma.episodeProgress.findMany({ where: { userId, watched: true }, select: { episodeId: true } }),
-    prisma.media.findMany({ orderBy: { releaseDate: "desc" }, take: 12 }),
+    prisma.media.findMany({ where: visibleMedia(userId), orderBy: { releaseDate: "desc" }, take: 12 }),
   ])
 
   const now = new Date()
@@ -1506,8 +1569,10 @@ app.get("/api/releases/unwatched", authenticate, async (request, response) => {
 
 app.get("/api/media", authenticate, async (request, response) => {
   const query = typeof request.query.q === "string" ? request.query.q.trim() : ""
+  const userId = response.locals.userId as string
   const media = await prisma.media.findMany({
-    where: query ? { title: { contains: query, mode: "insensitive" } } : undefined,
+    where: { ...visibleMedia(userId), title: query ? { contains: query, mode: "insensitive" } : undefined },
+    omit: { backupOwnerId: true, backupIdentity: true },
     orderBy: { releaseDate: "desc" },
     take: 20,
   })
@@ -1589,6 +1654,14 @@ app.patch("/api/library/:mediaId", authenticate, async (request, response) => {
   const mediaId = request.params.mediaId
   if (typeof mediaId !== "string") {
     response.status(400).json({ error: "Invalid media identifier" })
+    return
+  }
+  const media = await prisma.media.findFirst({
+    where: { id: mediaId, ...visibleMedia(userId) },
+    select: { id: true },
+  })
+  if (!media) {
+    response.status(404).json({ error: "Title not found" })
     return
   }
   const entry = await prisma.libraryEntry.upsert({

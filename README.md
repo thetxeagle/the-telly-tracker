@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/thetxeagle/the-telly-tracker/actions/workflows/publish-container.yml"><img alt="Container build" src="https://github.com/thetxeagle/the-telly-tracker/actions/workflows/publish-container.yml/badge.svg?branch=v0.3.0"></a>
-  <a href="CHANGELOG.md"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-ff6464?style=flat-square"></a>
+  <a href="https://github.com/thetxeagle/the-telly-tracker/actions/workflows/publish-container.yml"><img alt="Container build" src="https://github.com/thetxeagle/the-telly-tracker/actions/workflows/publish-container.yml/badge.svg?branch=v0.4.1"></a>
+  <a href="CHANGELOG.md"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-ff6464?style=flat-square"></a>
   <img alt="Docker Compose" src="https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white">
   <img alt="Node.js 22" src="https://img.shields.io/badge/Node.js-22-5FA04E?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white">
   <img alt="PostgreSQL 17" src="https://img.shields.io/badge/PostgreSQL-17-4169E1?style=flat-square&amp;logo=postgresql&amp;logoColor=white">
@@ -35,7 +35,7 @@ Built on:
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/sign-in-desktop.webp" alt="Desktop sign-in"><br><strong>Desktop sign-in</strong></td>
+    <td><img src="docs/screenshots/sign-in-desktop.webp" alt="Desktop sign-in with local, passkey, and example Pocket ID options"><br><strong>Desktop sign-in</strong></td>
     <td><img src="docs/screenshots/library.webp" alt="Media library"><br><strong>Library</strong></td>
   </tr>
   <tr>
@@ -54,6 +54,9 @@ Built on:
     <td><img src="docs/screenshots/admin-users.webp" alt="Administration user management"><br><strong>Administration: users</strong></td>
     <td align="center"><img src="docs/screenshots/sign-in-mobile.webp" alt="Mobile sign-in" width="260"><br><strong>Mobile sign-in</strong></td>
   </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/library-backup.webp" alt="Account settings controls to download and restore a library backup"><br><strong>Library backup and restore</strong></td>
+  </tr>
 </table>
 
 </details>
@@ -61,9 +64,12 @@ Built on:
 ## Features
 
 - Media library import
+- Personal library backup and restore
 - Internet calendar subscriptions
 - TOTP two-factor authentication
 - Optional passkeys for device-verified passwordless sign-in
+- Optional OpenID Connect sign-in with first-login account provisioning alongside local accounts
+- Administrator and member roles managed from **Administration → Users**
 - Self-service password changes and emailed password resets
 - SMTP invitation and password-reset delivery
 - Multi-user, isolated personal libraries
@@ -73,6 +79,14 @@ Built on:
 ### Import your media library
 
 Telly Tracker supports JSON import under Discover. Download or copy the ready-to-upload [`examples/library-import.example.json`](examples/library-import.example.json) file to use as a starting point. TMDB must be configured with `TMDB_ACCESS_TOKEN` for matching and imports.
+
+### Back up and restore your library
+
+Open **Account settings → Library backup** and select **Download backup**. The JSON file saves your tracked shows and movies, favorites, tracking statuses, and episode watch history. You can keep it for later or restore it to your account on another Telly Tracker installation.
+
+Choose the file in the same panel and select **Restore backup**. Restore adds missing tracking and history while preserving existing favorites, statuses, and watch states. If the shared catalog is missing a title or episodes, Telly Tracker uses a private copy. Restore works without a TMDB token.
+
+Files cover one account’s library and omit credentials and server settings. The backup limit is 16 MB, 10,000 titles, and 100,000 episodes. The authenticated `GET /api/library/backup` and `POST /api/library/backup` endpoints download and restore the same versioned JSON format.
 
 ## Quick Start with Docker
 
@@ -99,6 +113,43 @@ To load the fictional demo catalog and account, set `DEMO_SEED_DATA=true` in `.e
 
 - Email: `demo@telly.local`
 - Password: `demo1234`
+
+### Configure OpenID Connect
+
+Complete the first-launch wizard with a local owner account. Then register a confidential web client with your identity provider.
+
+1. Enable the authorization code flow, PKCE with `S256`, and the `openid email profile` scopes. The provider must supply a signed ID token and a verified email address in the ID token or UserInfo response for first-time users.
+2. Set `WEB_ORIGIN` to the browser-facing HTTPS origin and register its exact callback URL, for example `https://telly.example.com/api/auth/oidc/callback`.
+3. Set `OIDC_ISSUER_URL` to the provider’s HTTPS issuer identifier, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` in your deployment environment. The default token endpoint authentication is `client_secret_basic`. Set `OIDC_TOKEN_AUTH_METHOD=client_secret_post` if required by the provider. Recreate the app container.
+4. Select **Sign in with SSO**. Set `SSO_NAME="Example Identity"` to display **Sign in with Example Identity**. Local password, passkey, and account-recovery options remain available for local accounts.
+
+New SSO accounts start as members by default. **Open** registration lets anyone admitted by the identity provider with a verified email create an account. **Invite only** requires the person to open a Telly Tracker invitation for that verified email and select the SSO button. **Closed** blocks new accounts. Existing eligible SSO accounts can sign in in all three modes. Telly Tracker identifies returning SSO accounts by issuer and subject. If a new identity’s email already belongs to an account, the existing account keeps its original sign-in method and data.
+
+SSO accounts use the provider for authentication and MFA. Restrict application assignments at the provider to control who can sign in. Telly Tracker issues its own seven-day session after login. Signing out ends the Telly Tracker session, and provider access changes affect the next SSO sign-in.
+
+### Assign SSO roles with provider groups
+
+Create or select groups for Telly Tracker in your identity provider. For Pocket ID, request the `groups` scope and use the exact value from each group’s **Name** field. Pocket ID sends that value in the `groups` claim. [Pocket ID scopes and claims](https://pocket-id.org/docs/guides/scopes-and-claims)
+
+Replace the example provider label and group names with your own values.
+
+```dotenv
+SSO_NAME="Example Identity"
+OIDC_ADMIN_GROUPS=telly-admins
+OIDC_USER_GROUPS=telly-users
+```
+
+Use comma-separated, case-sensitive group names or IDs as sent by your provider. When either list is configured, an administrator-group match grants Admin and takes priority over a member-group match. A member-group match grants Member. SSO sign-in requires at least one match. New SSO accounts still follow the registration policy, including invitations. Leave both lists blank to assign roles inside Telly Tracker.
+
+The provider can send the list of group names or IDs as a string array in the ID token or UserInfo. The default claim is `groups`. Set `OIDC_GROUPS_CLAIM` to use a different top-level claim. Telly Tracker requests the `groups` scope when the provider advertises it. Set `OIDC_GROUPS_SCOPE` if the provider requires a different scope or omits it from discovery.
+
+Group membership is evaluated at SSO sign-in. A role change or confirmed loss of group access revokes that account’s existing Telly Tracker sessions. Changing or disabling the app’s group mapping requires affected SSO accounts to sign in again. When mapping is disabled, accounts whose roles came from groups return as members unless an administrator explicitly assigns a role. Local sign-in and roles stay independent of group mapping.
+
+### Manage administrator and member access
+
+Use **Administration → Users** to promote or demote local accounts and SSO accounts whose roles are managed in Telly Tracker. Update provider group membership for roles marked **Managed by SSO groups**. A role change signs that user out of existing sessions. Administrators can manage registration, invitations, SMTP, roles, and local 2FA recovery. Members can manage their own library, progress, and account settings.
+
+Administrators can change other users’ roles. The last local administrator retains access for recovery if the provider is unavailable. Local accounts configured in `ADMIN_EMAILS` retain their deployment-managed administrator role. Preserve a local owner or recovery account when enabling SSO.
 
 ### Configure SMTP
 
@@ -199,7 +250,16 @@ The complete runtime contract lives in [`.env.example`](.env.example):
 | `DATABASE_POOL_TIMEOUT_SECONDS` | No | Seconds Prisma waits for a pool connection; defaults to `10`. |
 | `JWT_SECRET` | Yes | Secret used to sign login sessions; use at least 32 random characters. |
 | `SETTINGS_ENCRYPTION_KEY` | Recommended | Stable 32+ character secret used to encrypt stored SMTP passwords and TOTP secrets; falls back to `JWT_SECRET` when omitted. |
-| `ADMIN_EMAILS` | No | Optional comma-separated recovery emails promoted to administrator on registration or sign-in. |
+| `ADMIN_EMAILS` | No | Comma-separated local recovery account emails promoted to administrator on registration or sign-in. |
+| `OIDC_ISSUER_URL` | With OIDC | HTTPS issuer identifier used for discovery, including any issuer path. |
+| `OIDC_CLIENT_ID` | With OIDC | Confidential web client identifier issued by the provider. |
+| `OIDC_CLIENT_SECRET` | With OIDC | Server-side client secret issued by the provider. |
+| `OIDC_TOKEN_AUTH_METHOD` | No | `client_secret_basic` (default) or `client_secret_post`. |
+| `SSO_NAME` | No | Sign-in button provider name. Defaults to `SSO`. |
+| `OIDC_ADMIN_GROUPS` | No | Comma-separated group names or IDs that grant Admin. |
+| `OIDC_USER_GROUPS` | No | Comma-separated group names or IDs that grant Member. |
+| `OIDC_GROUPS_CLAIM` | No | Top-level string-array claim. Defaults to `groups`. |
+| `OIDC_GROUPS_SCOPE` | No | Provider-specific scope to request for group membership. Defaults to the advertised `groups` scope, when available. |
 | `SMTP_ENABLED` | No | Set to `true` or `false` to manage SMTP through the deployment; leave blank to use setup/Admin configuration. |
 | `SMTP_HOST` | With environment SMTP | SMTP server hostname. |
 | `SMTP_PORT` | No | SMTP server port; defaults to `587`. |
@@ -212,7 +272,7 @@ The complete runtime contract lives in [`.env.example`](.env.example):
 | `WEB_ORIGIN` | Yes | Exact browser origin allowed by CORS and used to select secure cookies; use the public HTTPS URL in production, without a trailing slash. |
 | `CALENDAR_PUBLIC_URL` | No | Public app origin used for ICS subscription and event links; defaults to `WEB_ORIGIN`. |
 | `DEMO_SEED_DATA` | No | Loads the fictional catalog and demo account only when set to `true`. |
-| `APP_IMAGE` | No | Full combined application image reference; defaults to `ghcr.io/thetxeagle/the-telly-tracker:v0.3.0`. |
+| `APP_IMAGE` | No | Full combined application image reference; defaults to `ghcr.io/thetxeagle/the-telly-tracker:v0.4.1`. |
 | `WEB_DIST_DIR` | No | Internal path containing the compiled React application; the published image sets `/app/web-dist`. |
 | `TMDB_ACCESS_TOKEN` | For real metadata | Server-side bearer token for movie/show discovery and artwork. |
 | `TMDB_API_BASE_URL` | No | Overrides the TMDB API endpoint for testing or proxying. |

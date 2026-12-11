@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react"
-import { CheckCircle2Icon, FingerprintIcon } from "lucide-react"
+import { CheckCircle2Icon, FingerprintIcon, KeyRoundIcon } from "lucide-react"
 import { browserSupportsWebAuthn, startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser"
+import { cn } from "cn"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
@@ -11,9 +12,19 @@ import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from "@/comp
 import { api, ApiError } from "@/lib/api"
 import type { RegistrationMode } from "@/lib/types"
 
-type AuthScreenProps = { onAuthenticated: () => Promise<void> }
+type AuthScreenProps = { onAuthenticated: () => Promise<void>; focusOnMount: boolean; oidcEnabled: boolean; ssoName: string }
 
-export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
+const ssoErrors = new Map([
+  ["unavailable", "Single sign-on is unavailable. Try again or use your local account."],
+  ["invalid", "Single sign-on could not be completed. Start a new sign-in attempt."],
+  ["email", "Your sign-in provider must supply a verified email address."],
+  ["existing", "An account already uses this email. Sign in with its existing method."],
+  ["closed", "New account registration is closed."],
+  ["invite", "Open a valid invitation for your verified email and select single sign-on."],
+  ["groups", "Your sign-in provider did not confirm membership in a group with Telly Tracker access."],
+])
+
+export function AuthScreen({ onAuthenticated, focusOnMount, oidcEnabled, ssoName }: AuthScreenProps) {
   const query = new URLSearchParams(window.location.search)
   const inviteToken = query.get("invite")
   const [resetToken, setResetToken] = useState(query.get("reset") ?? "")
@@ -22,12 +33,26 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [registrationMode, setRegistrationMode] = useState<RegistrationMode | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
+  const [ssoError, setSsoError] = useState(() => ssoErrors.get(query.get("sso") ?? "") ?? "")
   const [notice, setNotice] = useState("")
   const [challengeToken, setChallengeToken] = useState("")
   const [factorCode, setFactorCode] = useState("")
   const [useRecoveryCode, setUseRecoveryCode] = useState(false)
   const canRegister = registrationMode === "OPEN" || (registrationMode === "INVITE_ONLY" && Boolean(inviteToken))
   const passkeySupported = window.isSecureContext && browserSupportsWebAuthn()
+  const showSso = oidcEnabled && (!registering || Boolean(inviteToken))
+  const ssoUrl = registering && inviteToken ? `/api/auth/oidc/start?invite=${encodeURIComponent(inviteToken)}` : "/api/auth/oidc/start"
+
+  useEffect(() => {
+    if (focusOnMount || ssoError) document.getElementById("auth-heading")?.focus()
+  }, [focusOnMount, ssoError])
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has("sso")) return
+    url.searchParams.delete("sso")
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`)
+  }, [])
 
   useEffect(() => {
     api<{ mode: RegistrationMode }>("/api/registration")
@@ -48,6 +73,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     setChallengeToken("")
     setFactorCode("")
     setError("")
+    setSsoError("")
     setNotice(message)
   }
 
@@ -55,6 +81,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     event.preventDefault()
     setSubmitting(true)
     setError("")
+    setSsoError("")
     setNotice("")
     const form = new FormData(event.currentTarget)
     const body = {
@@ -197,7 +224,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       <Card className="auth-card">
         <CardHeader>
           <a className="auth-mobile-brand" href="/" aria-label="Telly Tracker home"><img src="/telly-tracker-logo.svg" alt="" /></a>
-          <CardTitle>{title}</CardTitle>
+          <CardTitle as="h2" id="auth-heading" tabIndex={-1}>{title}</CardTitle>
           <CardDescription>{description}</CardDescription>
         </CardHeader>
         {challengeToken ? <form onSubmit={verifyFactor}>
@@ -226,6 +253,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           </FieldGroup></CardContent>
         </form> : <form onSubmit={handleSubmit}>
           <CardContent>
+            {ssoError ? <Alert variant="destructive" className="auth-notice"><AlertTitle>Single sign-on failed</AlertTitle><AlertDescription>{ssoError}</AlertDescription></Alert> : null}
             {notice ? <Alert className="auth-notice"><CheckCircle2Icon /><AlertTitle>Password changed</AlertTitle><AlertDescription>{notice}</AlertDescription></Alert> : null}
             <FieldGroup>
               {registering ? <Field><FieldLabel htmlFor="name">Name</FieldLabel><Input id="name" name="name" autoComplete="name" required minLength={2} /></Field> : null}
@@ -233,8 +261,11 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               <Field><FieldLabel htmlFor="password">Password</FieldLabel><Input id="password" name="password" type="password" autoComplete={registering ? "new-password" : "current-password"} required minLength={8} maxLength={72} />{registering ? <FieldDescription>Use between 8 and 72 characters.</FieldDescription> : <Button className="auth-forgot-link" type="button" variant="link" onClick={() => { setRequestingReset(true); setError(""); setNotice("") }}>Forgot password?</Button>}</Field>
               <Field data-invalid={Boolean(error)}><FieldError>{error}</FieldError></Field>
               <Button type="submit" size="lg" disabled={submitting}>{submitting ? "Opening your library…" : registering ? "Create account" : "Sign in"}</Button>
+              {!registering || showSso ? <div className="auth-divider"><span>or</span></div> : null}
+              {showSso ? <a className={cn(buttonVariants({ size: "lg", variant: "outline" }), "h-auto min-h-9 py-2 whitespace-normal")} data-slot="button" href={ssoUrl}>
+                <KeyRoundIcon data-icon="inline-start" /><span className="min-w-0 text-center [overflow-wrap:anywhere]">Sign in with {ssoName}</span>
+              </a> : null}
               {!registering ? <>
-                <div className="auth-divider"><span>or</span></div>
                 <Button type="button" size="lg" variant="outline" disabled={submitting || !passkeySupported} onClick={signInWithPasskey}><FingerprintIcon data-icon="inline-start" />Sign in with a passkey</Button>
                 {!passkeySupported ? <FieldDescription>Passkeys require a supported browser and a secure HTTPS connection.</FieldDescription> : null}
               </> : null}

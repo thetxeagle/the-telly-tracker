@@ -8,6 +8,7 @@
     "dev:web": "npm --prefix web run dev",
     "lint": "npm --prefix server run lint && npm --prefix web run lint",
     "test": "npm --prefix server run test",
+    "test:web": "npm --prefix web run test",
     "test:integration": "npm --prefix server run test:integration",
     "typecheck": "npm --prefix server run typecheck && npm --prefix web run typecheck"
   }

@@ -48,6 +48,8 @@ export type EpisodeSort = "SEASON_ASC" | "NEWEST_FIRST"
 export type SetupStatus = {
   requiresOwner: boolean
   setupComplete: boolean
+  oidcEnabled: boolean
+  ssoName?: string | null
   smtp: Pick<SmtpSettings, "source" | "enabled">
 }
 
@@ -73,6 +75,8 @@ export type AdminOverview = {
     name: string
     email: string
     isAdmin: boolean
+    usesSso: boolean
+    roleManaged: boolean
     totpEnabledAt: string | null
     createdAt: string
   }>
@@ -87,6 +91,7 @@ export type AdminOverview = {
 
 export type AccountSecurityStatus = {
   email: string
+  usesSso: boolean
   episodeSort: EpisodeSort
   passkeys: Array<{
     id: string

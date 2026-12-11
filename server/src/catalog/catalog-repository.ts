@@ -56,12 +56,13 @@ export class PrismaCatalogRepository implements CatalogRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
   async findById(id: string): Promise<StoredMediaIdentity | null> {
-    return this.prisma.media.findUnique({ where: { id }, select: identitySelect })
+    return this.prisma.media.findUnique({ where: { id, backupOwnerId: null }, select: identitySelect })
   }
 
   async findRefreshCandidates(staleBefore: Date, limit: number): Promise<StoredMediaIdentity[]> {
     return this.prisma.media.findMany({
       where: {
+        backupOwnerId: null,
         tmdbId: { not: null },
         OR: [{ metadataSyncedAt: null }, { metadataSyncedAt: { lt: staleBefore } }],
       },
@@ -78,7 +79,7 @@ export class PrismaCatalogRepository implements CatalogRepository {
   async save(record: CatalogRecord): Promise<SavedCatalogRecord> {
     return this.prisma.$transaction(async (transaction) => {
       const candidates = await transaction.media.findMany({
-        where: { OR: identityFilters(record.identity) },
+        where: { backupOwnerId: null, OR: identityFilters(record.identity) },
         select: identitySelect,
       })
       const existing = resolveMediaIdentity(record.identity, candidates)

@@ -122,3 +122,43 @@ test("parseConfig rejects weak secrets and invalid provider URLs", () => {
   assert.throws(() => parseConfig({ ...baseEnvironment, CALENDAR_PUBLIC_URL: "not-a-url" }), z.ZodError)
   assert.throws(() => parseConfig({ ...baseEnvironment, SMTP_ENABLED: "true" }), z.ZodError)
 })
+
+test("OIDC is optional and requires a complete HTTPS provider configuration", () => {
+  const oidcEnvironment = {
+    ...baseEnvironment,
+    OIDC_ISSUER_URL: "https://id.example.test/realms/telly",
+    OIDC_CLIENT_ID: "telly-client",
+    OIDC_CLIENT_SECRET: "test-client-secret",
+  }
+  assert.equal(parseConfig({ ...baseEnvironment, OIDC_ISSUER_URL: "", OIDC_CLIENT_ID: "", OIDC_CLIENT_SECRET: "" }).oidc, undefined)
+  assert.equal(parseConfig(oidcEnvironment).oidc?.issuer.href, oidcEnvironment.OIDC_ISSUER_URL)
+  assert.equal(parseConfig(oidcEnvironment).oidc?.tokenAuthMethod, "client_secret_basic")
+  assert.equal(parseConfig({ ...oidcEnvironment, OIDC_TOKEN_AUTH_METHOD: "client_secret_post" }).oidc?.tokenAuthMethod, "client_secret_post")
+  assert.throws(() => parseConfig({ ...oidcEnvironment, OIDC_CLIENT_SECRET: "" }), z.ZodError)
+  assert.throws(() => parseConfig({ ...oidcEnvironment, OIDC_ISSUER_URL: "http://127.0.0.1:3000" }), z.ZodError)
+  assert.throws(() => parseConfig({ ...oidcEnvironment, WEB_ORIGIN: "http://telly.example.test" }), z.ZodError)
+})
+
+test("OIDC group settings normalize group lists and keep the display name out of authorization", () => {
+  const environment = {
+    ...baseEnvironment,
+    OIDC_ISSUER_URL: "https://id.example.test",
+    OIDC_CLIENT_ID: "telly-client",
+    OIDC_CLIENT_SECRET: "test-client-secret",
+    OIDC_ADMIN_GROUPS: " owners, Admin ,owners  ",
+    OIDC_USER_GROUPS: "members",
+    OIDC_GROUPS_CLAIM: "roles",
+    OIDC_GROUPS_SCOPE: "roles",
+  }
+  const oidc = parseConfig(environment).oidc
+  assert.equal(oidc?.name, "SSO")
+  assert.deepEqual(oidc?.groupMapping?.adminGroups, ["Admin", "owners"])
+  assert.deepEqual(oidc?.groupMapping?.userGroups, ["members"])
+  assert.equal(oidc?.groupMapping?.claim, "roles")
+  assert.equal(oidc?.groupMapping?.scope, "roles")
+  const renamed = parseConfig({ ...environment, SSO_NAME: " Example Identity ", OIDC_ADMIN_GROUPS: "Admin,owners" }).oidc
+  assert.equal(renamed?.name, "Example Identity")
+  assert.equal(renamed?.groupMapping?.policy, oidc?.groupMapping?.policy)
+  assert.notEqual(parseConfig({ ...environment, OIDC_USER_GROUPS: "viewers" }).oidc?.groupMapping?.policy, oidc?.groupMapping?.policy)
+  assert.equal(parseConfig({ ...environment, OIDC_ADMIN_GROUPS: " , ", OIDC_USER_GROUPS: "" }).oidc?.groupMapping, undefined)
+})

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import {
   CheckIcon,
   CopyIcon,
@@ -46,6 +46,17 @@ const registrationModes: Array<{ mode: RegistrationMode; label: string; detail: 
   { mode: "CLOSED", label: "Closed", detail: "All new account creation is blocked." },
 ]
 
+function scrollAdminWorkspace(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.target !== event.currentTarget) return
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault()
+    event.currentTarget.scrollBy({ left: event.key === "ArrowLeft" ? -80 : 80 })
+  } else if (event.key === "Home" || event.key === "End") {
+    event.preventDefault()
+    event.currentTarget.scrollTo({ left: event.key === "Home" ? 0 : event.currentTarget.scrollWidth })
+  }
+}
+
 function formatDate(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value))
 }
@@ -92,7 +103,7 @@ export function AdminPortal() {
     setError("")
     try {
       const result = await api<{ registrationMode: RegistrationMode }>("/api/admin/settings", { method: "PATCH", body: JSON.stringify({ mode }) })
-      setOverview({ ...overview, registrationMode: result.registrationMode })
+      setOverview((current) => current && { ...current, registrationMode: result.registrationMode })
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not update registration access")
     } finally {
@@ -119,7 +130,7 @@ export function AdminPortal() {
       url.searchParams.set("invite", result.token)
       setInviteUrl(url.toString())
       setInviteDeliveryMessage(result.emailDelivery === "SENT" ? "Invitation email sent." : result.emailDelivery === "FAILED" ? "Email delivery failed. Copy the link instead." : "")
-      setOverview({ ...overview, invitations: [result.invitation, ...overview.invitations.filter((item) => item.email !== result.invitation.email)] })
+      setOverview((current) => current && { ...current, invitations: [result.invitation, ...current.invitations.filter((item) => item.email !== result.invitation.email)] })
       formElement.reset()
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not create invitation")
@@ -136,7 +147,7 @@ export function AdminPortal() {
     setSmtpMessage("")
     try {
       const result = await api<{ smtp: AdminOverview["smtp"] }>("/api/admin/smtp", { method: "PUT", body: JSON.stringify(smtpSettingsFromForm(new FormData(event.currentTarget), smtpEnabled, "adminSmtp")) })
-      setOverview({ ...overview, smtp: result.smtp })
+      setOverview((current) => current && { ...current, smtp: result.smtp })
       setSendInviteEmail(result.smtp.enabled)
       setSmtpMessage("SMTP settings saved.")
     } catch (caught) {
@@ -170,7 +181,7 @@ export function AdminPortal() {
     setError("")
     try {
       await api(`/api/admin/invitations/${invitationId}`, { method: "DELETE" })
-      setOverview({ ...overview, invitations: overview.invitations.filter((item) => item.id !== invitationId) })
+      setOverview((current) => current && { ...current, invitations: current.invitations.filter((item) => item.id !== invitationId) })
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not revoke invitation")
     }
@@ -181,12 +192,23 @@ export function AdminPortal() {
     setError("")
     try {
       await api(`/api/admin/users/${userId}/totp`, { method: "DELETE" })
-      setOverview({ ...overview, users: overview.users.map((user) => user.id === userId ? { ...user, totpEnabledAt: null } : user) })
+      setOverview((current) => current && { ...current, users: current.users.map((user) => user.id === userId ? { ...user, totpEnabledAt: null } : user) })
       return true
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "Could not reset two-factor authentication")
       return false
     }
+  }
+
+  async function updateUserRole(userId: string, isAdmin: boolean) {
+    const result = await api<{ id: string; isAdmin: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: "PATCH",
+      body: JSON.stringify({ isAdmin }),
+    })
+    setOverview((current) => current && {
+      ...current,
+      users: current.users.map((user) => user.id === result.id ? { ...user, isAdmin: result.isAdmin } : user),
+    })
   }
 
   if (loading) return <p className="empty-copy">Loading administration controls…</p>
@@ -219,7 +241,7 @@ export function AdminPortal() {
 
         <TabsContent value="access">
           <Card className="admin-workspace">
-            <CardContent>
+            <CardContent tabIndex={0} role="region" aria-label="Access administration workspace; scroll horizontally to see all table columns" onKeyDown={scrollAdminWorkspace}>
               <div className="admin-policy-grid">
                 <div>
                   <h2>Registration access</h2>
@@ -251,6 +273,7 @@ export function AdminPortal() {
               <Separator />
 
               <AdminTableSection title="Recent invitations" detail="Invitation activity and active links.">
+                <p className="admin-scroll-hint">Scroll horizontally to see all columns.</p>
                 <Table>
                   <TableHeader><TableRow><TableHead>Email</TableHead><TableHead>Status</TableHead><TableHead>Expires</TableHead><TableHead><span className="sr-only">Actions</span></TableHead></TableRow></TableHeader>
                   <TableBody>
@@ -277,17 +300,89 @@ export function AdminPortal() {
 
         <TabsContent value="users">
           <Card className="admin-workspace">
-            <CardHeader><CardTitle>Users</CardTitle><CardDescription>{overview.users.length} registered {overview.users.length === 1 ? "account" : "accounts"}. Administrators can reset another user’s 2FA when recovery codes are unavailable.</CardDescription></CardHeader>
-            <CardContent>
+            <CardHeader>
+              <CardTitle>Users</CardTitle>
+              <CardDescription>Administrators manage registration, invitations, email delivery, and user roles. Members manage their own libraries and account settings.</CardDescription>
+            </CardHeader>
+            <CardContent tabIndex={0} role="region" aria-label="User administration table; scroll horizontally to see all columns" onKeyDown={scrollAdminWorkspace}>
+              <p className="admin-scroll-hint">Scroll horizontally to see all columns.</p>
               <Table>
                 <TableHeader><TableRow><TableHead>User</TableHead><TableHead>Role</TableHead><TableHead>Two-factor</TableHead><TableHead>Joined</TableHead><TableHead><span className="sr-only">Actions</span></TableHead></TableRow></TableHeader>
-                <TableBody>{overview.users.map((user) => <TableRow key={user.id}><TableCell><strong>{user.name}</strong><span className="admin-user-email">{user.email}</span></TableCell><TableCell><Badge variant={user.isAdmin ? "default" : "outline"}>{user.isAdmin ? "Admin" : "Member"}</Badge></TableCell><TableCell><Badge variant={user.totpEnabledAt ? "secondary" : "outline"}>{user.totpEnabledAt ? "Enabled" : "Off"}</Badge></TableCell><TableCell>{formatDate(user.createdAt)}</TableCell><TableCell className="text-right">{user.totpEnabledAt && user.id !== overview.currentUserId ? <ResetTotpButton userName={user.name} onReset={() => resetUserTotp(user.id)} /> : null}</TableCell></TableRow>)}</TableBody>
+                <TableBody>{overview.users.map((user) => (
+                  <TableRow key={user.id}>
+                    <TableCell>
+                      <strong>{user.name}</strong>
+                      <span className="admin-user-email">{user.email}</span>
+                      <span className="admin-user-email">{user.usesSso ? "Single sign-on" : "Local account"}</span>
+                    </TableCell>
+                    <TableCell aria-live="polite">
+                      <Badge variant={user.isAdmin ? "default" : "outline"}>{user.isAdmin ? "Admin" : "Member"}</Badge>
+                      {user.roleManaged ? <span className="admin-user-email">{user.usesSso ? "Managed by SSO groups" : "Environment managed"}</span> : null}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={user.totpEnabledAt ? "secondary" : "outline"}>{user.usesSso ? "Provider managed" : user.totpEnabledAt ? "Enabled" : "Off"}</Badge>
+                    </TableCell>
+                    <TableCell>{formatDate(user.createdAt)}</TableCell>
+                    <TableCell>
+                      {user.id !== overview.currentUserId ? <div className="flex flex-wrap justify-end gap-2">
+                        {user.totpEnabledAt ? <ResetTotpButton userName={user.name} onReset={() => resetUserTotp(user.id)} /> : null}
+                        {!user.roleManaged ? <UserRoleButton user={user} onChange={() => updateUserRole(user.id, !user.isAdmin)} /> : null}
+                      </div> : null}
+                    </TableCell>
+                  </TableRow>
+                ))}</TableBody>
               </Table>
             </CardContent>
           </Card>
         </TabsContent>
       </Tabs>
     </section>
+  )
+}
+
+function UserRoleButton({ user, onChange }: { user: AdminOverview["users"][number]; onChange: () => Promise<void> }) {
+  const [open, setOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+  const action = user.isAdmin ? "Make member" : "Make admin"
+
+  async function applyRole() {
+    setSaving(true)
+    setError("")
+    try {
+      await onChange()
+      setOpen(false)
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : "Could not change the user role")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => {
+      if (!saving) {
+        setOpen(next)
+        setError("")
+      }
+    }}>
+      <AlertDialogTrigger render={<Button variant="outline" size="sm" aria-label={`${action} for ${user.email}`} />}>{action}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{user.isAdmin ? `Remove admin access for ${user.name}?` : `Make ${user.name} an administrator?`}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {user.isAdmin ? "They will keep access to their library and account settings." : "They will be able to manage registration, invitations, email delivery, and user roles."} They will need to sign in again.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert> : null}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={saving}>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant={user.isAdmin ? "destructive" : "default"} disabled={saving} onClick={applyRole}>
+            {saving ? "Saving…" : action}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 

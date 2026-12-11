@@ -38,7 +38,10 @@ model User {
   id                         String             @id @default(cuid())
   name                       String
   email                      String             @unique
-  passwordHash               String
+  passwordHash               String?
+  oidcIssuer                 String?
+  oidcSubject                String?
+  oidcRolePolicy             String?
   sessionVersion             Int                @default(0)
   isAdmin                    Boolean            @default(false)
   totpSecretEncrypted        String?
@@ -52,6 +55,7 @@ model User {
   createdAt                  DateTime           @default(now())
   updatedAt                  DateTime           @updatedAt
   library                    LibraryEntry[]
+  restoredMedia              Media[]
   progress                   EpisodeProgress[]
   invitations                Invitation[]       @relation("InvitationCreator")
   totpRecoveryCodes          TotpRecoveryCode[]
@@ -59,6 +63,19 @@ model User {
   passwordResetTokens        PasswordResetToken[]
   passkeys                   Passkey[]
   webAuthnChallenges         WebAuthnChallenge[]
+
+  @@unique([oidcIssuer, oidcSubject])
+}
+
+model OidcLoginAttempt {
+  tokenHash           String   @id
+  state               String
+  nonce               String
+  codeVerifier        String
+  invitationTokenHash String?
+  expiresAt           DateTime
+
+  @@index([expiresAt])
 }
 
 model Passkey {
@@ -162,6 +179,8 @@ model Invitation {
 model Media {
   id               String         @id @default(cuid())
   sourceId         String         @unique
+  backupOwnerId    String?
+  backupIdentity   Json?
   tmdbId           Int?
   tvmazeId         Int?           @unique
   imdbId           String?        @unique
@@ -183,9 +202,11 @@ model Media {
   updatedAt        DateTime       @updatedAt
   episodes         Episode[]
   library          LibraryEntry[]
+  backupOwner      User?          @relation(fields: [backupOwnerId], references: [id], onDelete: Cascade)
 
   @@unique([type, tmdbId])
   @@index([metadataSyncedAt])
+  @@index([backupOwnerId])
 }
 
 model Episode {
